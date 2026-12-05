@@ -56,14 +56,15 @@ internal sealed class ProtectionRig
 
     private int _books;
 
-    public ProtectionRig(Rig rig, ProtectionOptions? options = null)
+    public ProtectionRig(Rig rig, ProtectionOptions? options = null, Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null)
     {
         Rig = rig;
         Options = options ?? new ProtectionOptions();
         Trigger = new ProtectionTrigger(rig.Time);
         Service = new ProtectionService(
             rig.Execution, Trigger, rig.State, FreshQuoteAsync, rig.Journal, rig.Tradable?.Limits ?? Rig.Limits, Options, rig.Time,
-            NullLogger<ProtectionService>.Instance, delay: (d, _) => { rig.Time.Advance(d); return Task.CompletedTask; }, strategy: () => "safe.v2");
+            NullLogger<ProtectionService>.Instance, delay: (d, _) => { rig.Time.Advance(d); return Task.CompletedTask; }, strategy: () => "safe.v2",
+            stops: stops);
     }
 
     public Rig Rig { get; }

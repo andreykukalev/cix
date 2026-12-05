@@ -33,12 +33,16 @@ public sealed class RiskGate
     private readonly RiskLimits _limits;
     private readonly TimeProvider _time;
     private readonly TradableSymbols? _tradable;
+    private readonly bool _buysAllowed;
 
     /// <param name="tradable">
     /// The watched pairs, which the owner changes at run time within <paramref name="limits"/>. Without it, nothing can be
     /// traded: a gate never falls back to a wider list than the engine watches.
     /// </param>
-    public RiskGate(RiskLimits limits, TimeProvider? time = null, TradableSymbols? tradable = null)
+    /// <param name="buysAllowed">
+    /// False for the guard (ADR-0033): the engine only ever sells, so every buy is refused, whoever sends it.
+    /// </param>
+    public RiskGate(RiskLimits limits, TimeProvider? time = null, TradableSymbols? tradable = null, bool buysAllowed = true)
     {
         var errors = limits.Validate();
         if (errors.Count > 0)
@@ -49,7 +53,11 @@ public sealed class RiskGate
         if (tradable is not null && !ReferenceEquals(tradable.Limits, limits))
             throw new ArgumentException("The tradable list must follow the gate's own limits.", nameof(tradable));
         _tradable = tradable;
+        _buysAllowed = buysAllowed;
     }
+
+    /// <summary>Whether this gate lets any buy through; false for the guard, which only sells (ADR-0033).</summary>
+    public bool BuysAllowed => _buysAllowed;
 
     /// <summary>
     /// The most orders of any kind in the last minute at which a protective exit is still allowed: 20 coins, each with 5 quick
@@ -77,6 +85,10 @@ public sealed class RiskGate
         // A halt stops new risk, never the stop-loss that takes risk off: it can only sell what is held, and can't rest.
         if (portfolio.KillSwitchEngaged && !intent.IsProtectiveExit)
             return RiskVerdict.Reject("kill-switch", "The kill switch is engaged; no orders are allowed.");
+
+        // The guard only takes risk off: no buy, from an agent, a request or anything else, ever passes it (ADR-0033).
+        if (!_buysAllowed && intent.Side == OrderSide.Buy)
+            return RiskVerdict.Reject("sells-only", "The engine is a guard that only sells; it places no buys.");
 
         // Both: on the watched list of the moment, and permitted by the owner's limits file (a list can never widen it).
         if (_tradable?.Contains(intent.Symbol) != true || !_limits.Permits(intent.Symbol))

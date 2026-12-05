@@ -1024,7 +1024,11 @@ public sealed partial class MarketScanBackgroundService(
 public static class ScannerRegistration
 {
     /// <summary>Registers the universe (the watched pairs), the scanner and its background loop.</summary>
-    public static IServiceCollection AddCixScanner(this IServiceCollection services, ScannerOptions options, MarketUniverse universe)
+    /// <param name="run">
+    /// False for the guard (ADR-0033): the scanner is registered for the tools that read it, but never scans, so it sends no
+    /// exits and raises no stops; the guard's own stops are the only ones.
+    /// </param>
+    public static IServiceCollection AddCixScanner(this IServiceCollection services, ScannerOptions options, MarketUniverse universe, bool run = true)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(options);
@@ -1042,8 +1046,10 @@ public static class ScannerRegistration
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<ILogger<BinanceFeed>>(),
             () => MarketScanService.HasPlays(sp.GetRequiredService<IStrategySpecStore>().Active)));
-        services.AddHostedService<BinanceFeedService>();
         services.AddSingleton<MarketScanService>();
+        if (!run)
+            return services;
+        services.AddHostedService<BinanceFeedService>();
         services.AddHostedService<MarketScanBackgroundService>();
         return services;
     }

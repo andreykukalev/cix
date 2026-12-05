@@ -63,6 +63,43 @@ public sealed class RiskGateTests
         Assert.Equal("kill-switch", verdict.Rule);
     }
 
+    /// <summary>The guard's gate (ADR-0033): sells only.</summary>
+    private static RiskGate GuardGate()
+    {
+        var l = Limits();
+        return new(l, new FixedTime(Now), new TradableSymbols(l, [Btc]), buysAllowed: false);
+    }
+
+    [Fact]
+    public void Evaluate_GuardGate_RefusesEveryBuy()
+    {
+        var gate = GuardGate();
+
+        var verdict = gate.Evaluate(Buy(0.0006m), Portfolio(), Market()); // within every other limit
+
+        Assert.False(gate.BuysAllowed);
+        Assert.Equal((RiskOutcome.Rejected, "sells-only"), (verdict.Outcome, verdict.Rule));
+        Assert.Null(verdict.Order);
+    }
+
+    [Fact]
+    public void Evaluate_GuardGate_LetsSellsAndStopLossSellsThrough()
+    {
+        var gate = GuardGate();
+
+        var sell = gate.Evaluate(Sell(0.0001m), Portfolio(btcPosition: 50m), Market());
+        var stop = gate.Evaluate(StopSell(0.0001m), Portfolio(btcPosition: 50m, kill: true), Market());
+
+        Assert.Equal(RiskOutcome.Accepted, sell.Outcome);
+        Assert.Equal(RiskOutcome.Accepted, stop.Outcome);
+    }
+
+    [Fact]
+    public void Evaluate_DefaultGate_AllowsBuys()
+    {
+        Assert.True(Gate().BuysAllowed);
+    }
+
     private static OrderIntent StopSell(decimal size, decimal price = 49_600m) =>
         new(Btc, OrderSide.Sell, size, price, "c-stop", OrderPurpose.ProtectiveExit, TimeInForce.ImmediateOrCancel);
 

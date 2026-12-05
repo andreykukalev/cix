@@ -259,6 +259,9 @@ public sealed partial class ExecutionService : IActiveSymbolSource
     /// <summary>Whether the engine sent an order with this client order ID that it hasn't yet seen finish.</summary>
     public bool IsWorkingOrder(string clientOrderId) => _store.Current.Known.Contains(clientOrderId, StringComparer.Ordinal);
 
+    /// <summary>The guard's part of the engine state (ADR-0033), or null when it hasn't run.</summary>
+    public Cix.Engine.Guard.GuardState? GuardState => _store.Current.Guard;
+
     /// <summary>Position plans (stop and target by symbol) from the engine state.</summary>
     public IReadOnlyDictionary<string, PositionPlanState> PositionPlanStates => _store.Current.Plans;
 

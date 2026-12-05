@@ -92,12 +92,15 @@ public static class ExecutionRegistration
     /// and the service that confirms it on a fresh order book and sells. Needs market data, execution and the journal. With
     /// <see cref="ProtectionOptions.Enabled"/> false, stops are left to the scan as before.
     /// </summary>
-    public static IServiceCollection AddCixProtection(this IServiceCollection services, ProtectionOptions options)
+    /// <param name="guard">The engine is the guard (ADR-0033): its stops come from <see cref="Guard.GuardService"/>, not the plans.</param>
+    public static IServiceCollection AddCixProtection(this IServiceCollection services, ProtectionOptions options, bool guard = false)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
         services.AddSingleton(options);
+        if (guard && !options.Enabled)
+            throw new InvalidOperationException("The guard sells through the protection: Protection:Enabled must stay true.");
         if (!options.Enabled)
             return services;
 
@@ -117,7 +120,8 @@ public static class ExecutionRegistration
                 options,
                 sp.GetRequiredService<TimeProvider>(),
                 sp.GetRequiredService<ILogger<ProtectionService>>(),
-                strategy: () => sp.GetService<Strategy.IStrategySpecStore>()?.Active?.Label);
+                strategy: () => sp.GetService<Strategy.IStrategySpecStore>()?.Active?.Label,
+                stops: guard ? sp.GetRequiredService<Guard.GuardService>().StopsAsync : null);
         });
         services.AddHostedService(sp => sp.GetRequiredService<ProtectionService>());
         return services;

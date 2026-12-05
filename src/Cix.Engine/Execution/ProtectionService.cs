@@ -183,6 +183,7 @@ public sealed partial class ProtectionService : BackgroundService
     private readonly ILogger<ProtectionService> _logger;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly Func<string?> _strategy;
+    private readonly Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? _stops;
     private readonly ConcurrentDictionary<string, Task<ExitOutcome>> _running = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, BlockedExit> _blocked = new(StringComparer.Ordinal);
     private readonly Lock _startGate = new();
@@ -201,7 +202,8 @@ public sealed partial class ProtectionService : BackgroundService
         TimeProvider time,
         ILogger<ProtectionService> logger,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
-        Func<string?>? strategy = null)
+        Func<string?>? strategy = null,
+        Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null)
     {
         options.Validate();
         _execution = execution;
@@ -215,7 +217,14 @@ public sealed partial class ProtectionService : BackgroundService
         _logger = logger;
         _delay = delay ?? ((d, ct) => Task.Delay(d, time, ct));
         _strategy = strategy ?? (() => null);
+        _stops = stops;
     }
+
+    /// <summary>
+    /// Whether the stops come from elsewhere than the position plans: the guard's trailing stops (ADR-0033), which replace the
+    /// plans' stops entirely, so a stop from an old buy never applies to coins the owner bought.
+    /// </summary>
+    public bool ExternalStops => _stops is not null;
 
     /// <summary>Exits the engine keeps trying but couldn't complete, by coin.</summary>
     public IReadOnlyList<BlockedExit> Blocked => _blocked.Values.OrderBy(b => b.Symbol, StringComparer.Ordinal).ToList();
@@ -236,20 +245,23 @@ public sealed partial class ProtectionService : BackgroundService
     /// </summary>
     public async Task<int> RefreshAsync(CancellationToken cancellationToken)
     {
-        IReadOnlyList<PositionPlan>? plans;
+        IReadOnlyDictionary<string, decimal>? stops;
         try
         {
-            plans = await PositionPlans.LoadAsync(_execution, _journal, cancellationToken, skipUnpriced: true).ConfigureAwait(false);
+            stops = _stops is not null
+                ? await _stops(cancellationToken).ConfigureAwait(false)
+                : (await PositionPlans.LoadAsync(_execution, _journal, cancellationToken, skipUnpriced: true).ConfigureAwait(false))?
+                    .Where(p => p.StopLoss is > 0).ToDictionary(p => p.Symbol, p => p.StopLoss!.Value, StringComparer.Ordinal);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             LogPlansFailed(_logger, ex.GetType().Name, ex.Message);
-            plans = null;
+            stops = null;
         }
 
-        if (plans is not null)
+        if (stops is not null)
         {
-            _trigger.Arm(plans.Where(p => p.StopLoss is > 0).ToDictionary(p => p.Symbol, p => p.StopLoss!.Value, StringComparer.Ordinal));
+            _trigger.Arm(stops);
             ArmedAt = _time.GetUtcNow();
         }
 

@@ -2,6 +2,8 @@
 
 Live trading is CIX's only crypto engine in Azure since 2026-11-03: paper trading there was dropped (ADR-0028), and paper remains the engine's safe mode (the standby below, Docker Compose, the tests). Before that it ran next to paper (epic #72). The live engine runs in Azure in its own resource group, `rg-cix-live`, with its own Key Vault, identities and database in the shared Cosmos DB account. CI's checks and other agents have no role there (the live engine's own agent jobs run there, for it alone) (ADR-0013, [azure-hosting.md](research/azure-hosting.md), owner decisions 5 and 6). The first run is 100 EUR on the fixed Safe strategy.
 
+**Since ADR-0033 the live engine is a guard:** it never buys, runs no strategy or agents, and sells BTC or ETH the sub-account holds once the bid falls the set percentage (10% by default) below the highest bid since you last bought that coin. A pause doesn't stop those sells; stopping the engine (deactivating its revision) does. The strategy sections below describe the trading engine it was.
+
 Every step on this page is yours: agents can't set the live mode, add the keys, change the live limits or resume trading (CLAUDE.md rules 3, 5 and 6). This page grows as each part of #72 lands.
 
 ## The live limits (#66)
