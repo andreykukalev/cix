@@ -92,6 +92,7 @@ public sealed record PositionPlanState(
 /// <param name="KnownClientOrderIds">Older format: bare client order IDs. Read for compatibility and folded into <see cref="Orders"/> as they finish.</param>
 /// <param name="Orders">Orders sent and not yet seen finish, with what they are (see <see cref="SentOrder"/>).</param>
 /// <param name="Positions">Position plans by symbol (see <see cref="PositionPlanState"/>).</param>
+/// <param name="Guard">The guard's drop setting and each guarded coin's peak (ADR-0033); null until the guard first runs.</param>
 public sealed record EngineState(
     KillSwitchState KillSwitch,
     decimal PeakEquity,
@@ -100,7 +101,8 @@ public sealed record EngineState(
     IReadOnlyList<string>? KnownClientOrderIds = null,
     HoldingsBaseline? Holdings = null,
     IReadOnlyList<SentOrder>? Orders = null,
-    IReadOnlyDictionary<string, PositionPlanState>? Positions = null)
+    IReadOnlyDictionary<string, PositionPlanState>? Positions = null,
+    Cix.Engine.Guard.GuardState? Guard = null)
 {
     /// <summary>Client order IDs the engine sent and hasn't yet seen finish; recorded before each send.</summary>
     [JsonIgnore]

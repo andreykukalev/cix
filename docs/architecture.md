@@ -4,6 +4,10 @@ CIX (Crypto Intelligence eXchange) runs Claude agents that trade an allocated bu
 
 The full design discussion, with alternatives, sources and cost estimates, is in the [design doc](https://claude.ai/artifact/7kQpGbCRjzTwvPQTfWQNwr). This file records the current state; decisions are in [`docs/adr`](adr/).
 
+## The guard (ADR-0033)
+
+Since December 2026 the engine runs as a **guard**, Watchdog on the dashboard (`Guard:Enabled`): the owner buys and sells BTC and ETH by hand, and the engine only sells. Half of a coin goes once its mid has stayed the owner's percentage below the highest mid since they last bought it for three minutes, the rest at one and a half times that fall. The risk gate refuses every order but these stop-loss sells, the kill switch cancels only the engine's own orders, no strategy, scan or agents run, a live engine refuses to start without the guard, and the sells go through the same protective exits as before. The sections below describe the trading engine it was; that code stays dormant behind the switch.
+
 ## Operating model
 
 - You allocate capital to a dedicated Revolut X sub-account.

@@ -58,6 +58,7 @@ public sealed record OrderIntent(
 /// <param name="TotalExposureQuote">Positions plus open buy orders, in quote.</param>
 /// <param name="OpenBuyQuoteBySymbol">Open and just-sent buy orders per symbol, in quote; they count toward the position cap.</param>
 /// <param name="SellableBaseBySymbol">Base currency free to sell per symbol (not reserved by open sells), omitting amounts below the exchange minimum.</param>
+/// <param name="HeldBaseBySymbol">Base currency held per priced symbol, free and reserved.</param>
 public sealed record PortfolioSnapshot(
     decimal Equity,
     decimal PeakEquity,
@@ -67,7 +68,8 @@ public sealed record PortfolioSnapshot(
     int OrdersInLastMinute,
     bool KillSwitchEngaged,
     IReadOnlyDictionary<string, decimal>? OpenBuyQuoteBySymbol = null,
-    IReadOnlyDictionary<string, decimal>? SellableBaseBySymbol = null);
+    IReadOnlyDictionary<string, decimal>? SellableBaseBySymbol = null,
+    IReadOnlyDictionary<string, decimal>? HeldBaseBySymbol = null);
 
 /// <summary>Market reference for one symbol, typically the mid price.</summary>
 public sealed record MarketSnapshot(string Symbol, decimal ReferencePrice, DateTimeOffset AsOf);

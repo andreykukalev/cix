@@ -1,10 +1,9 @@
 'use strict';
-// CIX dashboard: reads /api/dashboard, /api/activity, /api/journal, /api/owner/strategies and /api/owner/pairs for the live
-// engine (the only crypto engine since ADR-0028) and renders them, and sends strategy switches (#108, ADR-0015), pair
-// additions and removals (ADR-0016), Pause and Resume and the analyst's Run now (ADR-0018): the only writes, each one
-// confirmed first. The whole site is the owner's
-// (ADR-0014): the platform sends anyone else to sign in, and the API answers only the confirmed owner.
-// Every value is written with textContent, never as HTML, so journal text can't inject markup. view.js holds the logic.
+// CIX dashboard: reads /api/dashboard and /api/journal for the crypto engine (the only one since ADR-0028) and renders them.
+// Since ADR-0033 the engine is Watchdog: it only sells BTC and ETH at a fall from the peak since the owner's last buy, and the
+// page shows its coins, stops and sales; its one write is the fall that sells (a guard-settings request, confirmed first).
+// The whole site is the owner's (ADR-0014): the platform sends anyone else to sign in, and the API answers only the confirmed
+// owner. Every value is written with textContent, never as HTML, so journal text can't inject markup. view.js holds the logic.
 // Every word goes through i18n.js (t): the language switch re-renders the whole page in Russian or English at once.
 
 const REFRESH_MS = 30_000;
@@ -12,7 +11,7 @@ const POLL_MS = 3_000;
 const V = window.CixView;
 const I = window.CixI18n;
 const t = I.t;
-const state = { mode: 'live', cryptoTab: 'overview', stocksTab: 'stocks', lang: 'ru', journal: null, period: 'day', viewer: { signedIn: false, name: null }, view: null, signedOut: false, timer: null, tab: 'overview', strategies: null, pairs: null };
+const state = { mode: 'live', cryptoTab: 'overview', stocksTab: 'stocks', lang: 'ru', journal: null, viewer: { signedIn: false, name: null }, view: null, signedOut: false, timer: null, tab: 'overview' };
 const SIGN_IN = '/.auth/login/aad?post_login_redirect_uri=/';
 
 function el(tag, props = {}, ...children) {
@@ -138,17 +137,6 @@ function figure(label, value, cls) {
   return el('div', { class: 'figure' }, el('span', { class: 'label', text: label }), el('span', { class: `amount ${cls ?? ''}`, text: value }));
 }
 
-// The scan's signal counts, and under them one chip per coin the next trader run acts on (green buy, red sell, amber stale order).
-function signalsFigure(scan) {
-  const box = figure(t('Signals'), scan ? t('{buy} buy · {sell} sell', { buy: scan.entrySignals, sell: scan.exitSignals }) : '–');
-  const items = V.signalItems(scan?.signalKey);
-  if (items.length > 0) {
-    const tone = { buy: 'ok', sell: 'bad', stale: 'warn' };
-    box.append(el('span', { class: 'signal-chips' }, ...items.map((i) => el('span', { class: `badge signal ${tone[i.kind]}`, text: i.symbol, title: i.title }))));
-  }
-  return box;
-}
-
 function signed(value) {
   const n = Number(value);
   return Number.isFinite(n) && n !== 0 ? (n > 0 ? 'pos' : 'neg') : '';
@@ -160,20 +148,6 @@ function renderTiles(view) {
   tile('tile-engine', engineTone, t({ running: 'Running', stale: 'Not responding', unknown: 'Unknown' }[e.state] ?? 'Unknown'),
     e.heartbeatAt ? t('heartbeat {ago}', { ago: ago(e.heartbeatAt) }) : t('no status record yet'));
 
-  tile('tile-trading', e.halted ? 'bad' : e.halted === false ? 'ok' : 'warn', e.halted ? t('Halted') : e.halted === false ? t('Active') : '–',
-    e.halted
-      ? [`${e.haltCategory ? t(e.haltCategory) : ''} ${e.haltedSince ? t('since {ago}', { ago: ago(e.haltedSince) }) : ''}`.trim(),
-        e.haltAlsoCategory ? el('span', { class: 'line', text: t('Also, {ago}: {category}', { ago: ago(e.haltAlsoAt), category: t(e.haltAlsoCategory) }) }) : null]
-      : t('real money'));
-  renderControl(view);
-
-  renderStrategyTile(e);
-
-  const mv = e.marketView;
-  const regime = mv?.active ? mv.regime : 'Neutral';
-  tile('tile-view', { RiskOff: 'bad', RiskOn: 'ok' }[regime] ?? '', t({ RiskOn: 'Risk-on', RiskOff: 'Risk-off', Neutral: 'Neutral' }[regime] ?? regime),
-    mv?.active ? `${t('until {time}', { time: timeOf(mv.validUntil) })}${mv.avoid?.length ? ` · ${t('avoid {coins}', { coins: mv.avoid.join(', ') })}` : ''}` : t('no active view'));
-
   const quoteAge = ms(e.oldestQuoteAt) === null ? null : (Date.now() - ms(e.oldestQuoteAt)) / 1000;
   tile('tile-data', quoteAge === null ? 'warn' : quoteAge > 120 ? 'bad' : 'ok', quoteAge === null ? '–' : quoteAge > 120 ? t('Stale') : t('Fresh'),
     [e.oldestQuoteAt ? t('oldest price {ago}', { ago: ago(e.oldestQuoteAt) }) : t('no prices yet'), e.unquotedSymbols?.length ? ` · ${t('none for {coins}', { coins: e.unquotedSymbols.join(', ') })}` : '']);
@@ -184,38 +158,8 @@ function renderTiles(view) {
     s.exchange ? ago(s.exchange) : '–',
     s.reconcileProblem ? says(s.reconcileProblem, s.reconcileProblemRu) : t('portfolio checked against the exchange'));
 
-  const m = V.monitors(view, Date.now(), ago);
-  for (const [key, id] of [['database', 'tile-database'], ['scanner', 'tile-scanner'], ['trader', 'tile-trader'], ['analyst', 'tile-analyst'], ['positions', 'tile-positions']]) {
-    tile(id, m[key].tone, m[key].value, m[key].sub.map((line) => el('span', { class: 'line', text: line })));
-  }
-  renderAnalystButton(view);
-}
-
-/**
- * The running strategy, as the engine reports it: on the Overview's Active strategy tile, and in the header on every tab.
- * The mode is always manual: the owner switches strategy on the Strategy tab; nothing switches by itself.
- */
-function renderStrategyTile(engine) {
-  const a = V.activeStrategy(engine);
-  const stale = !!engine && engine.state !== 'running';
-  const line = (text) => el('span', { class: 'line', text });
-  const notes = a ? [
-    line(t('Risk profile: {profile}', { profile: a.profile })),
-    line(t('Mode: {mode}', { mode: a.mode })),
-    line(`${a.sourceText}${a.since ? ` ${ago(a.since)}` : ''}`),
-    a.switchingTo ? line(t('switching to {name}…', { name: a.switchingTo })) : null,
-    a.refused ? line(t('switch to {name} refused', { name: a.refused })) : null,
-  ] : [stale ? t('the engine isn\'t reporting') : t('not reported yet')];
-  // The tile reports health, not risk: a running strategy is ok whatever its profile (the header badge shows the profile).
-  tile('tile-strategy', a ? (stale || a.refused ? 'warn' : 'ok') : 'warn', a ? a.title : '–', notes);
-
-  const badge = document.getElementById('strategy-badge');
-  badge.textContent = a ? `${a.title}${a.profileKey === 'custom' ? ` · ${a.profile}` : ''} · ${a.mode}${a.switchingTo ? ` → ${a.switchingTo}` : ''}` : t('strategy: –');
-  badge.className = `badge strategy ${a?.switchingTo ? 'pending' : a?.refused ? 'bad' : a ? a.tone : ''}`;
-  badge.title = a
-    ? t('The strategy the engine runs now: {name}, {profile} risk, {mode} mode, {source}. Open the Strategy tab to switch.',
-      { name: a.title, profile: a.profile, mode: a.mode.toLowerCase(), source: a.sourceText })
-    : t('The engine hasn\'t reported its strategy yet.');
+  const db = V.monitors(view, Date.now(), ago).database;
+  tile('tile-database', db.tone, db.value, db.sub.map((line) => el('span', { class: 'line', text: line })));
 }
 
 function renderPortfolio(view) {
@@ -224,182 +168,21 @@ function renderPortfolio(view) {
   document.getElementById('figures').replaceChildren(
     figure(t('Equity'), money(p.equity, p.currency)),
     figure(t('Cash'), money(p.cash, p.currency)),
+    figure(t('In coins'), money(p.exposure, p.currency)),
     figure(t('P&L today'), money(p.pnlToday, p.currency), signed(p.pnlToday)),
-    figure(t('Peak equity'), money(p.peakEquity, p.currency)),
-    figure(t('Drawdown'), p.drawdownPct === null || p.drawdownPct === undefined ? '–' : `${p.drawdownPct.toFixed(2)} %`, p.drawdownPct > 0 ? 'neg' : ''),
-    figure(t('Exposure'), money(p.exposure, p.currency)),
   );
-  rows('holdings', p.holdings ?? [], (h) => [
-    h.symbol, td(money(h.valueQuote, p.currency), 'num'), td(price(h.entryPrice), 'num'),
-    td(h.protected ? price(h.stopLoss) : el('span', { class: 'badge bad', text: t('none') }), 'num'), td(price(h.takeProfit), 'num'), h.planStatus ? t(h.planStatus) : '–',
-  ], t('Nothing held.'));
-}
-
-function renderCycle(view) {
-  const c = view.cycle;
-  const scan = c.lastScan;
-  document.getElementById('cycle').replaceChildren(
-    figure(t('Last scan'), scan ? ago(scan.at) : '–'),
-    figure(t('Coins ranked'), scan ? t('{ranked} of {total}', { ranked: scan.ranked, total: Number(scan.ranked) + Number(scan.excluded) }) : '–'),
-    signalsFigure(scan),
-    figure(t('Last trader run'), c.lastTraderRun ? ago(c.lastTraderRun.lastAt) : '–'),
-  );
-  rows('orders', c.ordersInFlight ?? [], (o) => [when(o.sentAt), o.symbol, t(o.side), td(amount(o.size, 0), 'num'), td(price(o.limitPrice), 'num'), named(V.orderSource(o.source)), shortId(o.clientOrderId)], t('No orders working.'));
-  const agents = Object.entries(view.agents ?? {});
-  rows('agents', agents, ([name, a]) => [
-    name, a.lastRun ? shortId(a.lastRun.runId) : '–', a.lastRun ? when(a.lastRun.lastAt) : '–',
-    td(String(a.runsToday), 'num'), td(String(a.lastRun?.calls ?? 0), 'num'), td(String(a.lastRun?.orders ?? 0), 'num'),
-  ], t('No agent runs in the last 48 hours.'));
+  rows('holdings', p.holdings ?? [], (h) => [h.symbol, td(money(h.valueQuote, p.currency), 'num')], t('Nothing held.'));
 }
 
 function renderTables(view) {
-  rows('trades', view.trades, (f) => [
-    when(f.at), f.symbol ?? '–', f.side ? t(f.side) : '–', td(amount(f.filledSize, 0), 'num'), td(price(f.averagePrice), 'num'), td(price(f.fee), 'num'),
-    named(V.orderSource(f.source)), f.status ? t(f.status) : '–', shortId(f.clientOrderId),
-  ], t('No fills in the last 48 hours.'));
-  rows('decisions', view.decisions, (d) => [
-    when(d.at), t(d.actor), named(V.toolAction(d.action)), d.symbol ?? '–', d.side ? t(d.side) : '–', td(amount(d.size, 0), 'num'), td(price(d.price), 'num'),
-    el('span', { class: `badge ${{ placed: 'ok', rejected: 'bad', failed: 'bad', uncertain: 'warn' }[d.status] ?? ''}`, text: d.status ? t(d.status) : '–' }),
-    td(why(d), 'why'),
-  ], t('No decisions in the last 48 hours.'));
   rows('problems', view.problems, (p) => [when(p.at), t(p.source), t(p.kind), td(says(p.message, p.messageRu), 'why')], t('Nothing went wrong in the last 48 hours.'));
   if (!state.journal) renderActivity(view.activity, t('No journal entries in the last 48 hours.'));
   rows('state', view.stateDocuments, (s) => [el('span', { class: 'mono', text: s.id }), s.type ?? '–', when(s.updatedAt), td(s.about ? t(s.about) : '', 'why')],
     t('No state documents.'));
 }
-
-/** The reason first, then the evidence, the risk plan and what happened; the technical text folded away under it. */
-function why(d) {
-  const ru = state.lang === 'ru' && d.explanationRu;
-  const x = ru ? d.explanationRu : d.explanation;
-  if (!x) return d.rationale ?? d.summary ?? '';
-  const wrap = el('div', { class: 'explain', lang: ru ? 'ru' : 'en' },
-    el('p', { class: 'headline', text: x.headline }),
-    x.points?.length ? el('ul', { class: 'points' }, x.points.map((p) => el('li', { text: p }))) : null,
-    x.risk ? el('p', { class: 'risk', text: x.risk.text }) : null,
-    x.outcome ? el('p', { class: 'outcome', text: x.outcome }) : null);
-  if (x.raw) wrap.append(el('details', { class: 'raw', lang: 'en' }, el('summary', { text: t('Technical') }), el('p', { class: 'mono', text: x.raw })));
-  return wrap;
-}
-
 function renderActivity(entries, emptyText) {
   rows('activity', entries, (e) => [when(e.at), e.kind, e.actor, shortId(e.runId), td(e.summary, 'why'), shortId(e.id)], emptyText);
 }
-
-const DIRECTION_LABEL = { risk: 'Risk', opportunity: 'Opportunity', watch: 'Watch' }; // through t() when shown
-const DIRECTION_TONE = { risk: 'bad', opportunity: 'ok', watch: 'warn' };
-const REGIME_TONE = { 'risk-off': 'bad', 'risk-on': 'ok' }; // the news cards' colours: risk red, opportunity green
-const SEVERITY_LABEL = { 3: 'high', 2: 'medium', 1: 'low' };
-
-/** An external link: https only (the API checks too), opened in a new tab without access back to this page. */
-function sourceLink(url, host) {
-  let href = null;
-  try { href = new URL(url).protocol === 'https:' ? url : null; } catch { /* not a URL */ }
-  return href ? el('a', { href, target: '_blank', rel: 'noopener noreferrer nofollow', text: host || t('source') }) : null;
-}
-
-function chips(symbols, tone) {
-  return (symbols ?? []).map((s) => el('span', { class: tone ? `chip ${tone}` : 'chip', text: s }));
-}
-
-function renderBriefing(view) {
-  const b = view.briefing ?? {};
-  const a = b.analyst;
-  document.getElementById('briefing-meta').textContent = [
-    a ? `${t('analyst {ago}', { ago: ago(a.recordedAt) })}${a.active ? '' : ` ${t('(view expired)')}`}` : t('no analyst view in 24 hours'),
-    b.scanAt ? `${t('scan {ago}', { ago: ago(b.scanAt) })}${b.scanStale ? ` ${t('(stale)')}` : ''}` : t('no scan yet'),
-  ].join(' · ');
-
-  const summary = document.getElementById('analyst-summary');
-  summary.replaceChildren(...(a ? [
-    el('span', { class: `badge ${REGIME_TONE[a.regime] ?? ''}`, text: t(a.regime ?? 'unknown') }), ' ',
-    says(a.summary ?? '', a.summaryRu),
-    a.avoid?.length && a.active ? el('span', {}, ` ${t('Avoid:')} `, ...chips(a.avoid, 'avoid')) : null,
-  ].filter((n) => n !== null) : [t('The analyst has not recorded a view in the last 24 hours.')]));
-
-  const highlights = a?.highlights ?? [];
-  document.getElementById('highlights').replaceChildren(...(highlights.length
-    ? highlights.map((h) => el('li', { class: `card ${h.direction}` },
-      el('div', { class: 'head' },
-        el('span', { class: `badge ${DIRECTION_TONE[h.direction] ?? ''}`, text: t(DIRECTION_LABEL[h.direction] ?? h.direction) }),
-        el('span', { class: 'badge', text: t(`${h.impact} impact`) }),
-        says(h.title, h.titleRu, 'title'),
-        ...chips(h.symbols)),
-      h.detail ? el('p', { class: 'detail' }, says(h.detail, h.detailRu)) : null,
-      el('p', { class: 'meta' }, sourceLink(h.source, h.sourceHost))))
-    : [el('li', { class: 'muted', text: a ? t('No major news or events flagged.') : '' })]));
-
-  const attention = b.attention ?? [];
-  document.getElementById('attention').replaceChildren(...(attention.length
-    ? attention.map((item) => el('li', { class: `card ${item.direction}` },
-      el('div', { class: 'head' },
-        el('span', { class: `badge ${DIRECTION_TONE[item.direction] ?? ''}`, text: t(DIRECTION_LABEL[item.direction] ?? item.direction) }),
-        el('span', { class: 'chip', text: item.symbol }),
-        item.held ? el('span', { class: 'badge', text: t('held') }) : null,
-        el('span', { class: 'muted small', text: t(`${SEVERITY_LABEL[item.severity] ?? 'low'} priority`) })),
-      el('ul', { class: 'reasons' }, item.reasons.map((r, i) => el('li', {}, says(r, item.reasonsRu?.[i]))))))
-    : [el('li', { class: 'muted', text: b.market?.length ? t('Nothing unusual in the latest scan.') : t('No scan yet.') })]));
-
-}
-
-function move(c) {
-  return el('span', { class: `move ${c.dir}`, 'aria-label': c.label, title: c.label, text: c.text });
-}
-
-function renderCoins(view) {
-  const b = view.briefing ?? {};
-  const scan = new Map((b.market ?? []).map((r) => [r.symbol, r]));
-  document.getElementById('coins-meta').textContent = b.scanAt
-    ? `${t('moves up to the scan at {time} ({ago})', { time: timeOf(b.scanAt), ago: ago(b.scanAt) })}${b.scanStale ? t(', stale') : ''}`
-    : t('no scan yet');
-  rows('coins', V.coins(view, state.pairs?.mode === state.mode ? state.pairs : null, state.lang), (c) => {
-    const r = scan.get(c.symbol) ?? {};
-    return [
-      [el('span', { class: 'chip', text: c.symbol }), c.level ? [' ', el('span', { class: `badge level ${c.level.tone}`, title: c.level.detail, text: c.level.label })] : null],
-      c.held ? el('span', { class: 'badge ok', text: t('held') }) : el('span', { class: 'muted', text: '–' }),
-      td(move(c.hour), 'num'), td(move(c.day), 'num'),
-      td(c.rank === null ? '–' : String(c.rank), 'num'), r.trend ? t({ flat: 'sideways' }[r.trend] ?? r.trend) : '–',
-      td(r.volatility === null || r.volatility === undefined ? '–' : `${(r.volatility * 100).toFixed(1)}%`, 'num'),
-      td(r.volumeRatio === null || r.volumeRatio === undefined ? '–' : `${r.volumeRatio.toFixed(1)}×`, 'num'),
-      c.signal ? el('span', { class: `badge ${c.signal === 'buy' ? 'ok' : 'bad'}`, text: t(c.signal) }) : '–',
-      whyCell(c),
-    ];
-  }, t('No scan yet.'));
-  renderFilterChange(view.engine?.filterChange ?? null);
-}
-
-const dismissedChanges = {}; // per mode, for when the browser keeps no storage
-
-/** The banner after a strategy switch (ADR-0021): which coins entered and left trading, until the owner dismisses it. */
-function renderFilterChange(change) {
-  const key = `cix-filter-change-${state.mode}`;
-  let dismissed = dismissedChanges[state.mode] ?? null;
-  try { dismissed = localStorage.getItem(key) ?? dismissed; } catch { /* storage may be unavailable: this page's memory stands in */ }
-  const shown = V.filterChange(change, dismissed);
-  const node = document.getElementById('coins-change');
-  node.hidden = !shown;
-  if (!shown) { node.replaceChildren(); return; }
-  const close = el('button', { type: 'button', class: 'ghost', text: t('Dismiss') });
-  close.addEventListener('click', () => {
-    dismissedChanges[state.mode] = shown.at;
-    try { localStorage.setItem(key, shown.at); } catch { /* storage may be unavailable */ }
-    node.hidden = true;
-  });
-  node.replaceChildren(
-    el('strong', {}, `${shown.title} (`, when(shown.at), ')'),
-    el('ul', {}, shown.lines.map((line) => el('li', { text: line }))),
-    close);
-}
-
-/** Why there is no buy: the kind (filtered out, a strategy rule, held back, a new pair), the reason, and the figures behind it. */
-function whyCell(c) {
-  if (!c.why) return td(c.note ?? '', 'why');
-  return td([
-    el('span', { class: `why-kind ${c.why.kind}${c.why.alarm ? ' alarm' : ''}`, text: c.why.label }), ' ', c.why.text,
-    c.why.detail ? el('span', { class: 'why-detail', text: c.why.detail }) : null,
-  ], 'why');
-}
-
 
 function banner(text, bad, link) {
   const node = document.getElementById('banner');
@@ -432,8 +215,7 @@ async function getJson(url) {
 function signedOut() {
   state.signedOut = true;
   clearInterval(state.timer);
-  document.getElementById('strategy-dialog').close();
-  document.getElementById('pair-dialog').close();
+  document.getElementById('guard-dialog').close();
   for (const node of document.querySelectorAll('main > :not(#banner), .tabs')) node.hidden = true;
   // Back to the same tab after signing in: the hash is one of TABS or STOCKS_TABS, set by setTab.
   banner(t('Your sign-in has ended.'), true, { href: `${SIGN_IN}${encodeURIComponent(location.hash)}`, text: t('Sign in again') });
@@ -442,7 +224,7 @@ function signedOut() {
 
 async function refresh() {
   if (state.signedOut) return;
-  // Stocks is a mode of its own (the switch's third button): it reads the stocks advice alone, none of the crypto engine's.
+  // Stocks is a mode of its own (the switch's second button): it reads the stocks advice alone, none of the crypto engine's.
   if (state.tab === 'stocks') { await refreshStocks(); return; }
   try {
     const view = await getJson(`/api/dashboard?mode=${encodeURIComponent(state.mode)}`);
@@ -457,103 +239,19 @@ async function refresh() {
     banner(t("Couldn't load the dashboard: {error}", { error: error.message }), true);
     document.getElementById('updated').textContent = t('Update failed');
   }
-  if (!state.signedOut) await Promise.all([refreshActivity(), state.tab === 'strategy' ? refreshStrategies() : null, state.tab === 'coins' ? refreshPairs() : null]);
 }
 
 /** Everything /api/dashboard feeds, in the page's language: after each refresh, and again when the language changes. */
 function renderDashboard(view) {
   renderTiles(view);
-  renderBriefing(view);
-  renderCoins(view);
+  renderGuard(view);
   renderPortfolio(view);
-  renderCycle(view);
   renderTables(view);
   const readErrors = view.problems.filter((p) => p.kind === 'read');
   banner(view.engine.state === 'stale'
     ? t("The engine hasn't reported for {time}: it may be stopped, or unable to reach the database.", { time: since(view.engine.heartbeatAt) })
     : readErrors.length ? readErrors.map((p) => V.pick(p.message, p.messageRu, state.lang).text).join(' ') : null, view.engine.state === 'stale');
   document.getElementById('updated').textContent = t('Updated {time}', { time: timeOf(view.generatedAt) });
-}
-
-// --- Trading activity -------------------------------------------------------------------------------------------------------
-
-const SVG = 'http://www.w3.org/2000/svg';
-
-function svg(tag, attrs, text) {
-  const node = document.createElementNS(SVG, tag);
-  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-async function refreshActivity() {
-  if (state.signedOut) return;
-  const meta = document.getElementById('volume-meta');
-  const { mode } = state;
-  try {
-    const activity = await getJson(`/api/activity?period=${encodeURIComponent(state.period)}&mode=${encodeURIComponent(mode)}`);
-    if (state.mode !== mode) return; // the mode changed while this was loading
-    state.activity = activity;
-    renderVolume(activity);
-  } catch (error) {
-    if (error instanceof SignedOut) { signedOut(); return; }
-    if (state.mode !== mode) return; // the other mode's failure
-    state.activity = null;
-    meta.textContent = t("Couldn't load trading activity: {error}", { error: error.message });
-  }
-}
-
-function renderVolume(a) {
-  const c = a.current;
-  const p = a.previous ?? {};
-  const unit = t({ day: 'today', week: 'this week', month: 'this month' }[a.period]);
-  const before = t({ day: 'yesterday', week: 'last week', month: 'last month' }[a.period]);
-  document.getElementById('volume-meta').textContent = t('{current} ({unit}, UTC) against {previous} ({before}). {trades} trades, turnover {turnover} {currency} from {from} to {to}.', {
-    current: V.months(c.label), unit, previous: p.label ? V.months(p.label) : t('nothing'), before, trades: a.total.trades, turnover: a.total.turnover,
-    currency: a.currency, from: a.total.from, to: a.total.to,
-  }) + (a.truncated ? ` ${t('Not all fills could be counted: the totals are incomplete.')}` : '');
-  const card = (label, value, now, prev, sub) => {
-    const vs = V.versus(now, prev);
-    return el('div', { class: 'figure' },
-      el('span', { class: 'label', text: label }),
-      el('span', { class: 'amount', text: value }),
-      el('span', { class: sub ? 'vs' : `vs ${vs.dir}`, text: sub ?? vs.text }));
-  };
-  document.getElementById('volume-cards').replaceChildren(
-    card(t('Turnover'), `${c.turnover} ${a.currency}`, c.turnover, p.turnover),
-    card(t('Bought'), `${c.buyVolume} ${a.currency}`, c.buyVolume, p.buyVolume),
-    card(t('Sold'), `${c.sellVolume} ${a.currency}`, c.sellVolume, p.sellVolume),
-    card(t('Trades'), String(c.trades), c.trades, p.trades, t('{buys} buys · {sells} sells', { buys: c.buys, sells: c.sells })),
-    card(t('Fees'), `${c.fees} ${a.currency}`, c.fees, p.fees, t('not in turnover')),
-  );
-  const chartNode = document.getElementById('volume-chart');
-  // As wide as it shows, so the labels aren't stretched: the chart scales its height only.
-  const width = Math.round(chartNode.getBoundingClientRect().width) || 640; // 0 while its tab is hidden: redrawn when it opens
-  chartNode.setAttribute('viewBox', `0 0 ${width} 190`);
-  const labelEvery = Math.max(1, Math.ceil(48 / (width / Math.max(1, a.periods.length)))); // a label is about 48px wide
-  const g = V.chart(a.periods, { width, height: 160, labelEvery, period: a.period });
-  chartNode.replaceChildren(svg('title', { id: 'volume-chart-title' }, t('Buy and sell volume by {period}, largest {max} {currency}', { period: t(a.period), max: g.max.toFixed(2), currency: a.currency })));
-  document.getElementById('volume-unit').textContent = t('volume in {currency}', { currency: a.currency });
-  for (const b of g.bars) {
-    const group = svg('g', {});
-    group.append(svg('title', {}, b.title));
-    if (b.sell.height > 0) group.append(svg('rect', { x: b.x, y: b.sell.y, width: b.width, height: b.sell.height, class: 'sell' }));
-    if (b.buy.height > 0) group.append(svg('rect', { x: b.x, y: b.buy.y, width: b.width, height: b.buy.height, class: 'buy' }));
-    if (b.label) { // under its bar, kept inside the chart at either end
-      const mid = b.x + b.width / 2;
-      const [x, anchor] = mid < 24 ? [0, 'start'] : mid > width - 24 ? [width, 'end'] : [mid, 'middle'];
-      group.append(svg('text', { x, y: 178, 'text-anchor': anchor, class: 'tick' }, b.label));
-    }
-    chartNode.append(group);
-  }
-  chartNode.append(svg('line', { x1: 0, y1: 160, x2: width, y2: 160, class: 'axis' }));
-}
-
-function setPeriod(period) {
-  state.period = period;
-  try { localStorage.setItem('cix-period', period); } catch { /* storage may be unavailable */ }
-  for (const button of document.querySelectorAll('[data-period]')) button.setAttribute('aria-pressed', String(button.dataset.period === period));
-  refreshActivity();
 }
 
 // --- Who is signed in, and where the owner's requests stand --------------------------------------------------------------------
@@ -591,323 +289,159 @@ document.getElementById('request-status-close').addEventListener('click', () => 
   node.hidden = true;
 });
 
-// --- Strategy (#108) ---------------------------------------------------------------------------------------------------------
+// --- Watchdog (ADR-0033): the guarded coins, their stops and sales, and the owner's fall that sells -------------------------
 
-async function refreshStrategies() {
-  if (state.signedOut) return;
-  try {
-    const view = await getJson(`/api/owner/strategies?mode=${encodeURIComponent(state.mode)}`);
-    if (view.mode !== state.mode) return; // the mode changed while this was loading
-    state.strategies = view;
-    state.strategiesError = null;
-    renderStrategies(view);
-  } catch (error) {
-    if (error instanceof SignedOut) { signedOut(); return; }
-    state.strategiesError = error.message;
-    renderStrategiesError();
+/** A fraction as a percentage: 0.075 -> "7.5%". */
+function fallPercent(fraction, digits = 1) {
+  return fraction === null || fraction === undefined || !Number.isFinite(fraction) ? '–' : `${Number((fraction * 100).toFixed(digits))}%`;
+}
+
+const GUARD_EVENTS = {
+  sale: 'Sale', armed: 'Armed', 're-armed': 'Re-armed after a buy', disarmed: 'No longer held', 'drop-set': 'Fall changed',
+  'leftovers-cancelled': 'Old orders cancelled',
+};
+const SALE_OUTCOMES = {
+  exited: 'done', recovered: 'the price came back above the stop', notconfirmed: 'not confirmed: the price was back above the stop',
+  stopped: 'stopped with the engine', leaselost: 'stopped: another engine took over', nostop: 'nothing to sell',
+};
+
+/** One coin's state in words: selling, blocked, below the stop (and for how long), or how far above it. */
+function coinState(c, g) {
+  if (g.exiting.includes(c.symbol)) return el('span', { class: 'badge bad', text: t('Selling now') });
+  const blocked = g.blocked.find((b) => b.symbol === c.symbol);
+  if (blocked) return el('span', { class: 'badge bad', text: t('Sale blocked: {problem}', { problem: blocked.problem ?? '–' }) });
+  if (c.stop === null || c.mid === null) return el('span', { class: 'muted', text: t('Waiting for a price') });
+  if (c.armed) return el('span', { class: 'badge bad', text: t('Stop reached: sells at the next order book check') });
+  if (c.belowSince && g.confirmForSeconds > 0) {
+    return el('span', { class: 'badge warn', text: t('Below the stop for {time}; sells once that reaches {confirm} min', { time: since(c.belowSince), confirm: Math.round(g.confirmForSeconds / 60) }) });
   }
+  return el('span', { class: 'muted', text: t('{distance} above the stop', { distance: fallPercent((c.mid - c.stop) / c.mid) }) });
 }
 
-function renderStrategiesError() {
-  document.getElementById('strategy-note').textContent = t("Couldn't load the strategies: {error}", { error: state.strategiesError });
-}
-
-function renderStrategies(view) {
-  const running = view.strategies.find((s) => s.active) ?? null;
-  const sel = V.selectionState(view.selection);
-  const active = view.active ? V.activeStrategy({ strategy: view.active.label }) : null; // for its risk profile
-  document.getElementById('strategy-meta').textContent = view.active?.since ? t('since {time}', { time: new Date(view.active.since).toLocaleString(I.locale()) }) : '';
-  document.getElementById('strategy-running').replaceChildren(
-    figure(t('Strategy'), running ? V.strategyName(running) : view.active ? view.active.label : '–'),
-    figure(t('Risk profile'), active ? active.profile : '–'),
-    figure(t('Mode'), t('Manual')),
-    figure(t('Selection'), view.selection ? `${sel.label}${view.selection.requested ? ` · ${view.selection.requested}` : ''}` : t('not reported'), sel.tone === 'bad' ? 'neg' : ''),
-    figure(t('Checked'), view.selection?.checkedAt ? ago(view.selection.checkedAt) : '–'),
-  );
-  const problems = view.selection?.problems ?? [];
-  document.getElementById('strategy-note').textContent = [
-    view.readOnlyReason ? t(view.readOnlyReason) : null,
-    view.note ? t(view.note) : null,
-    problems.length ? problems.map((p) => t(p)).join(' ') : null,
-    running?.riskProfile ? t(running.riskProfile) : null,
-  ].filter(Boolean).join(' ');
-
-  // One card per strategy that trades, Safe, Balanced and Risky first.
-  const tradable = view.strategies.filter((s) => s.canTrade);
-  const byKey = Object.fromEntries(view.groups.flatMap((g) => g.parameters).map((p) => [p.key, p]));
-  // A spec sets each size as an amount, a share of the capital, or both: the card shows what it sets.
-  const facts = [[['orderQuote', 'orderFraction'], 'Largest order'], [['maxPositionQuotePerSymbol', 'maxPositionFractionPerSymbol'], 'Most in one coin'],
-    [['maxExposureFraction'], 'Most in coins'], [['dailyLossStopQuote', 'dailyLossStopFraction'], 'Daily loss stop'], [['entryCooldownMinutes'], 'Cooldown']]; // labels through t() when shown
-  const factValue = (s, keys) => {
-    const set = keys.filter((key) => s.values[key] !== undefined && s.values[key] !== null);
-    return set.length ? set.map((key) => V.paramValue(s.values[key], byKey[key])).join(' · ') : V.paramValue(undefined, byKey[keys[0]]);
-  };
-  document.getElementById('strategy-cards').replaceChildren(...(tradable.length ? tradable.map((s) => {
-    const button = el('button', { type: 'button', class: s.active ? 'ghost' : 'primary', text: s.active ? t('Running') : t('Switch to {name}', { name: V.strategyName(s) }) });
-    button.disabled = s.active || !view.editable || state.strategyPending;
-    if (!view.editable) button.title = t(view.readOnlyReason);
-    button.addEventListener('click', () => openStrategy(s));
-    return el('li', { class: `card ${s.active ? 'running' : ''}` },
-      el('div', { class: 'head' }, el('span', { class: 'title', text: V.strategyName(s) }), s.active ? el('span', { class: 'badge ok', text: t('running') }) : null,
-        s.featured ? null : el('span', { class: 'badge', text: t('other') })),
-      s.purpose ? el('p', { class: 'detail', text: t(s.purpose) }) : null,
-      s.riskProfile ? el('p', { class: 'meta muted small', text: t(s.riskProfile) }) : null,
-      el('dl', {}, facts.flatMap(([keys, label]) => [el('dt', { text: t(label) }), el('dd', { text: factValue(s, keys) })])),
-      el('div', { class: 'actions' }, button));
-  }) : [el('li', { class: 'muted', text: t('No strategies in the database yet: the engine adds them when it starts.') })]));
-
-  // Every parameter: one column per strategy that trades, then the range, what a change reaches, and whose limit it is.
-  const head = document.querySelector('#params thead tr');
-  head.replaceChildren(el('th', { text: t('Parameter') }), ...tradable.map((s) => el('th', { class: 'num', text: V.strategyName(s) })),
-    el('th', { text: t('Valid range') }), el('th', { text: t('A change reaches') }), el('th', { text: t('Limit') }));
-  const body = document.querySelector('#params tbody');
-  const columns = tradable.length + 4;
-  body.replaceChildren(...(view.groups.length ? view.groups.flatMap((g) => [
-    el('tr', { class: 'group' }, el('td', { colspan: String(columns), text: t(g.title) })),
-    ...g.parameters.map((p) => el('tr', {},
-      el('td', { class: 'param', 'data-label': t('Parameter') }, el('strong', { text: t(p.label) }), el('p', { text: t(p.explanation) })),
-      ...tradable.map((s) => el('td', { class: `num ${s.active ? 'running' : ''}`, 'data-label': V.strategyName(s), text: V.paramValue(s.values[p.key], p) })),
-      el('td', { 'data-label': t('Valid range'), text: V.paramRange(p) }),
-      el('td', { 'data-label': t('A change reaches'), text: t(p.applies) }),
-      el('td', { 'data-label': t('Limit'), text: V.paramLimit(p, view.mandatory) }))),
-  ]) : [el('tr', { class: 'empty' }, el('td', { colspan: String(columns), text: t('The engine hasn\'t written the parameter schema yet.') }))]));
-
-  rows('mandatory', view.mandatory, (m) => [
-    el('strong', { text: t(m.label) }), td(t(m.value), 'num'), td(t(m.explanation), 'why'),
-    m.source !== 'risk-limits' ? t('the engine (fixed)')
-      : view.mode === 'live' ? t('config/risk-limits.live.json (owner only)') : t('config/risk-limits.json (owner only)'),
-  ], t('Not reported yet.'));
-
-  rows('switches', view.requests, (r) => [
-    when(r.createdAt), `${r.name}@v${r.version}${r.note ? ` · ${r.note}` : ''}`,
-    el('span', { class: `badge ${{ accepted: 'ok', new: 'pending', superseded: '', invalid: 'bad', expired: 'warn' }[r.status] ?? 'warn'}`, text: t(r.status) }),
-    td(r.detail ? engineSays(r.detail, r.detailRu) : (r.status === 'new' ? t('waiting for the engine') : ''), 'why'),
-  ], view.editable ? t('No switches in the last 7 days.') : t('Live has no switches yet.'));
-}
-
-let strategyChoice = null;
-
-function openStrategy(target) {
-  const view = state.strategies;
-  if (!view?.editable) return;
-  const running = view.strategies.find((s) => s.active) ?? null;
-  const live = view.mode === 'live';
-  // One id per dialog: a retry is the same request. The mode is the view's, as the dialog opened.
-  strategyChoice = { name: target.name, version: target.version, mode: view.mode, id: crypto.randomUUID() };
-  const form = document.getElementById('strategy-form');
-  form.reset();
-  for (const input of form.querySelectorAll('input')) input.disabled = false;
-  document.getElementById('strategy-title').textContent = t(live ? 'Switch live trading to {name} (real money)' : 'Switch to {name} (paper)', { name: V.strategyName(target) });
-  document.getElementById('strategy-live').hidden = !live;
-  document.getElementById('strategy-purpose').textContent = [target.purpose, target.riskProfile].filter(Boolean).map((x) => t(x)).join(' ');
-  const changes = V.strategyChanges(running, target, view.groups);
-  document.getElementById('strategy-changes').replaceChildren(...(changes.length
-    ? changes.map((c) => el('li', { class: c.openPositions ? 'open' : '' }, `${c.label}: ${c.from} → ${c.to}`, c.openPositions ? el('strong', { text: ` (${t('open positions too')})` }) : null))
-    : [el('li', { text: t('No parameter differs from the running strategy.') })]));
-  document.getElementById('strategy-coins').replaceChildren(...V.strategyCoins(target.preview).map((line) => el('li', { text: line })));
-  document.getElementById('strategy-error').hidden = true;
-  document.getElementById('strategy-send').disabled = false;
-  document.getElementById('strategy-send').textContent = t('Switch strategy');
-  document.getElementById('strategy-dialog').showModal();
-}
-
-async function sendStrategy(event) {
-  event.preventDefault();
-  const form = document.getElementById('strategy-form');
-  const r = V.strategyRequestBody({ ...strategyChoice, note: form.elements.note.value }, strategyChoice.id);
-  const error = document.getElementById('strategy-error');
-  if (r.error) { error.textContent = r.error; error.hidden = false; return; }
-  if (strategyChoice.mode === 'live') {
-    if (!form.elements.confirmLive.checked) {
-      error.textContent = t('Tick the box first: this changes real-money trading.');
-      error.hidden = false;
-      return;
-    }
-    r.body.confirmLive = true;
+/** What a sale or a guard event did, in words. */
+function guardEventText(e) {
+  if (e.kind === 'sale') {
+    const outcome = t(SALE_OUTCOMES[e.outcome] ?? e.outcome ?? '–');
+    return e.sold > 0
+      ? t('{sold} sold at {price} on average; {outcome}', { sold: amount(e.sold, 0), price: amount(e.averagePrice), outcome })
+      : outcome;
   }
-  const send = document.getElementById('strategy-send');
-  send.disabled = true;
-  for (const input of form.querySelectorAll('input')) input.disabled = true; // from the first send on, a retry sends the same request
-  send.textContent = t('Sending…');
-  try {
-    const response = await api('/api/owner/strategy-requests', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-cix-request': '1' },
-      body: JSON.stringify(r.body),
-    });
-    const answer = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(answer.error ? t(answer.error) : t('The dashboard answered {status}.', { status: response.status }));
-    document.getElementById('strategy-dialog').close();
-    trackStrategy(answer.request);
-  } catch (e) {
-    if (e instanceof SignedOut) { signedOut(); return; }
-    error.textContent = t('Not confirmed: {error} Send again to retry: it stays the same, single request.', { error: e.message });
-    error.hidden = false;
-    send.disabled = false;
-  } finally {
-    send.textContent = t('Switch strategy');
+  if (e.kind === 'drop-set') return t('from {before} to {after}', { before: fallPercent(e.dropBefore), after: fallPercent(e.dropFraction) });
+  if (e.kind === 'armed' || e.kind === 're-armed') {
+    return t('peak {peak}; half sells at {first}, the rest at {second}', { peak: amount(e.peak), first: amount(e.firstStop), second: amount(e.secondStop) });
   }
+  return e.summary ?? '';
 }
 
-/** Follows a switch until the engine has taken it, then until the engine status reports the outcome. */
-function trackStrategy(item) {
-  state.strategyPending = true;
-  const started = Date.now();
-  const label = `${item.name}@v${item.version}`;
-  const mode = item.tradingMode ?? 'paper';
-  requestStatus(t('Strategy switch to {label}: sent, waiting for the engine…', { label }), 'pending');
-  if (state.strategies) renderStrategies(state.strategies);
-  const timer = setInterval(async () => {
-    const stop = (text, tone, reload = true) => {
-      clearInterval(timer);
-      state.strategyPending = false;
-      requestStatus(text, tone);
-      if (state.strategies) renderStrategies(state.strategies); // the switch buttons again
-      // The header and the Active strategy tile show the outcome at once, not at the next 30-second refresh. refresh()
-      // reads the strategies too while their tab is open; reload is false when they were read just now.
-      refresh();
-      if (reload && state.tab !== 'strategy') refreshStrategies();
-    };
-    if (Date.now() - started > 5 * 60_000) { stop(t('Strategy switch to {label}: no answer after 5 minutes; see Your strategy switches.', { label }), 'warn'); return; }
-    try {
-      const response = await api(`/api/owner/strategy-requests/${encodeURIComponent(item.createdAt.slice(0, 10))}/${encodeURIComponent(item.id)}?mode=${encodeURIComponent(mode)}`);
-      if (!response.ok) return; // not readable yet, or offline for a moment
-      const it = await response.json();
-      if (it.status === 'new') return;
-      if (it.status !== 'accepted') { stop(`${t('Strategy switch to {label}: {status}.', { label, status: t(it.status) })} ${it.detail ? t(it.detail) : ''}`.trim(), 'bad'); return; }
-      // Accepted: the engine validates and switches; its status reports within a minute.
-      await refreshStrategies();
-      const sel = state.strategies?.selection;
-      // The status names this request when its time matches (an earlier switch to the same version has another).
-      if (sel?.requested === label && Date.parse(sel.requestedAt ?? '') === Date.parse(item.createdAt) && ['active', 'refused'].includes(sel.state)) {
-        stop(sel.state === 'active'
-          ? t('Strategy switch to {label}: active. New trades follow it from the next scan.', { label })
-          : `${t('Strategy switch to {label}: refused.', { label })} ${sel.problems.map((p) => t(p)).join(' ')}`, sel.state === 'active' ? 'ok' : 'bad', false);
-      } else {
-        requestStatus(t('Strategy switch to {label}: accepted; the engine applies it before the next trader run…', { label }), 'pending');
-      }
-    } catch (error) {
-      if (error instanceof SignedOut) { clearInterval(timer); signedOut(); }
-    }
-  }, POLL_MS * 2);
-}
-
-// --- Trading pairs (ADR-0016) ------------------------------------------------------------------------------------------------
-
-async function refreshPairs() {
-  if (state.signedOut) return;
-  try {
-    const view = await getJson(`/api/owner/pairs?mode=${encodeURIComponent(state.mode)}`);
-    if (view.mode !== state.mode) return; // the mode changed while this was loading
-    state.pairs = view;
-    state.pairsError = null;
-    renderPairs(view);
-    if (state.view) renderCoins(state.view); // the Coins table lists tradable pairs the scan hasn't covered yet
-  } catch (error) {
-    if (error instanceof SignedOut) { signedOut(); return; }
-    state.pairsError = error.message;
-    renderPairsError();
+function renderGuard(view) {
+  const g = view.guard;
+  const alert = document.getElementById('guard-alert');
+  const form = document.getElementById('guard-form');
+  if (!g) {
+    document.getElementById('guard-rule').textContent = t("The engine doesn't report Watchdog: it may be stopped, or an older version.");
+    document.getElementById('guard-meta').textContent = '';
+    alert.hidden = true;
+    form.hidden = true;
+    rows('guard-coins', [], () => [], t('Nothing to show.'));
+    rows('guard-events', [], () => [], t('Nothing to show.'));
+    return;
   }
-}
-
-function renderPairsError() {
-  document.getElementById('pairs-note').textContent = t("Couldn't load the trading pairs: {error}", { error: state.pairsError });
-}
-
-function renderPairs(view) {
-  const busy = !view.editable || state.pairPending;
-  const { note, empty, options } = V.pairsNote(view);
-  document.getElementById('pairs-meta').textContent = [
-    view.cap ? t('{n} of at most {cap}', { n: view.tradable.length, cap: view.cap }) : t('{n} watched', { n: view.tradable.length }),
-    view.changedAt ? t('changed {ago}', { ago: ago(view.changedAt) }) : null,
+  const confirm = Math.round(g.confirmForSeconds / 60);
+  document.getElementById('guard-rule').textContent = t(
+    'Sells half of a coin once its price has stayed {drop} below the highest price since your last buy for {confirm} min, and the rest at {second}. It never buys and never touches your orders.',
+    { drop: fallPercent(g.dropFraction), second: fallPercent(g.dropFraction * g.secondStopFactor), confirm });
+  document.getElementById('guard-meta').textContent = [
+    g.setAt ? t('fall set {ago}', { ago: ago(g.setAt) }) : t('fall as configured'),
+    g.refreshedAt ? t('balances checked {ago}', { ago: ago(g.refreshedAt) }) : null,
   ].filter(Boolean).join(' · ');
-  document.getElementById('pairs-note').textContent = note;
-  const blockedPairs = [];
-  document.getElementById('pairs-tradable').replaceChildren(...(view.tradable.length ? view.tradable.map((p) => {
-    const blocked = p.pending ? null : V.removeBlock(p.symbol, state.view?.mode === state.mode ? state.view : null);
-    const remove = el('button', { type: 'button', class: 'ghost', title: blocked ?? t('Stop trading {symbol}', { symbol: p.symbol }), text: p.pending === 'remove' ? t('removing…') : t('Remove') });
-    remove.disabled = busy || !!p.pending || !!blocked; // the list may be empty (ADR-0021)
-    remove.addEventListener('click', () => openPair('remove', p.symbol));
-    if (blocked) blockedPairs.push(el('li', {}, el('strong', { text: p.symbol }), `: ${blocked}`));
-    if (!p.adopted) return el('li', {}, el('span', { text: p.symbol }), remove);
-    // A held coin the engine watches but the owner didn't add: the strategy doesn't buy it until the owner adds it (ADR-0021).
-    const allow = el('button', { type: 'button', class: 'ghost', title: t('On the account, not added by you: the strategy doesn\'t buy it until you add it'), text: t('Add') });
-    allow.disabled = busy || !!p.pending;
-    allow.addEventListener('click', () => openPair('add', p.symbol));
-    return el('li', {}, el('span', { text: p.symbol }), el('span', { class: 'muted', text: t('on the account') }), allow, remove);
-  }) : [el('li', { class: 'muted', text: t('No pairs listed yet.') })]));
-  const blockedList = document.getElementById('pairs-blocked');
-  blockedList.hidden = !blockedPairs.length;
-  blockedList.replaceChildren(...(blockedPairs.length ? [el('li', { class: 'head', text: t("Remove is off while a pair still has a balance or a working order; the engine refuses it too:") }), ...blockedPairs] : []));
+  const problems = [
+    g.waiting.length ? t('Not guarded now, no fresh price: {coins}.', { coins: g.waiting.join(', ') }) : null,
+    view.engine.state === 'stale' ? t("The engine isn't reporting: nothing is guarded while it is stopped.") : null,
+  ].filter(Boolean);
+  alert.hidden = problems.length === 0;
+  alert.textContent = problems.join(' ');
+  form.hidden = !state.viewer.signedIn;
+  // An applied fall shows at once: the engine's status, written once a minute, catches up with it.
+  if (state.guardApplied && (ms(g.setAt) ?? 0) >= state.guardApplied.at) state.guardApplied = null;
+  const shown = state.guardApplied?.dropFraction ?? g.dropFraction;
+  if (state.guardApplied) {
+    document.getElementById('guard-rule').textContent = t('Applied: half sells at a fall of {drop}, the rest at {second}. This panel shows it within a minute.',
+      { drop: fallPercent(shown), second: fallPercent(shown * g.secondStopFactor) });
+  }
+  const input = document.getElementById('guard-drop');
+  if (document.activeElement !== input && !state.guardPending && !state.guardEdited) input.value = String(Number((shown * 100).toFixed(1)));
+  document.getElementById('guard-save').disabled = !!state.guardPending;
 
-  const form = document.getElementById('pairs-add');
-  const choice = document.getElementById('pairs-choice');
-  form.hidden = !view.editable;
-  choice.replaceChildren(...(options.length
-    ? options.map((p) => el('option', { value: p.symbol, text: p.symbol }))
-    : [el('option', { value: '', text: empty })]));
-  choice.disabled = busy || view.full || !options.length;
-  document.getElementById('pairs-add-button').disabled = choice.disabled;
-
-  rows('pair-requests', view.requests, (r) => [
-    when(r.createdAt), `${t(r.action === 'remove' ? 'Remove {symbol}' : 'Add {symbol}', { symbol: r.symbol ?? '?' })}${r.note ? ` · ${r.note}` : ''}`,
-    el('span', { class: `badge ${{ accepted: 'ok', new: 'pending', invalid: 'bad', rejected: 'bad', expired: 'warn' }[r.status] ?? 'warn'}`, text: t(r.status) }),
-    td(r.detail ? engineSays(r.detail, r.detailRu) : (r.status === 'new' ? t('waiting for the engine') : ''), 'why'),
-  ], view.editable ? t('No pair changes in the last 7 days.') : t('Live has no pair changes.'));
+  rows('guard-coins', g.coins, (c) => [
+    el('span', { class: 'chip', text: c.symbol }), td(amount(c.held, 0), 'num'), td(amount(c.mid), 'num'), td(amount(c.peak), 'num'),
+    td(amount(c.firstStop), 'num'), td(amount(c.secondStop), 'num'), c.stage === 0 ? t('Half') : t('The rest'), td(coinState(c, g), 'why'),
+  ], t('No BTC or ETH held: nothing to guard.'));
+  rows('guard-events', g.events, (e) => [
+    when(e.at), e.symbol ?? '–',
+    el('span', { class: `badge ${e.kind === 'sale' && e.sold > 0 ? 'bad' : ''}`, text: t(e.kind === 'sale' && !(e.sold > 0) ? 'No sale' : GUARD_EVENTS[e.kind] ?? e.kind) }),
+    td(guardEventText(e), 'why'),
+  ], t('No sales or changes in the last 48 hours.'));
 }
 
-let pairChoice = null;
+let guardChoice = null;
 
-function openPair(action, symbol) {
-  if (!state.pairs?.editable || !symbol) return;
-  const live = state.pairs.mode === 'live';
-  pairChoice = { action, symbol, mode: state.pairs.mode, id: crypto.randomUUID() }; // one id per dialog: a retry is the same request
-  const form = document.getElementById('pair-form');
+/** The dialog that confirms a new fall: what it means, and whether a coin is already below the new first stop. */
+function openGuard() {
+  const g = state.view?.guard;
+  if (!g || state.guardPending) return;
+  const value = Number(String(document.getElementById('guard-drop').value).replace(',', '.'));
+  const form = document.getElementById('guard-dialog-form');
   form.reset();
   for (const input of form.querySelectorAll('input')) input.disabled = false;
-  document.getElementById('pair-title').textContent = live
-    ? t(action === 'remove' ? 'Remove {symbol} from live trading (real money)' : 'Add {symbol} to live trading (real money)', { symbol })
-    : t(action === 'remove' ? 'Remove {symbol} (paper)' : 'Add {symbol} (paper)', { symbol });
-  document.getElementById('pair-live').hidden = !live;
-  document.getElementById('pair-summary').textContent = action === 'remove'
-    ? t('The engine stops trading {symbol}: no new orders, prices no longer polled. It refuses if you still hold {coin} or have an open order in it.', { symbol, coin: symbol.split('-')[0] })
-    : t('The engine checks that the exchange lists {symbol} as active, then starts loading its prices. Whether it trades is the strategy\'s filters\' call at every scan. Every order in it goes through the same safety limits.', { symbol });
-  document.getElementById('pair-send').textContent = action === 'remove' ? t('Remove pair') : t('Add pair');
-  document.getElementById('pair-error').hidden = true;
-  document.getElementById('pair-send').disabled = false;
-  document.getElementById('pair-dialog').showModal();
+  guardChoice = { id: crypto.randomUUID(), dropPercent: value };
+  const valid = Number.isFinite(value) && value >= 2 && value <= 20 && Math.abs(value * 10 - Math.round(value * 10)) < 1e-6;
+  const confirm = Math.round(g.confirmForSeconds / 60);
+  document.getElementById('guard-summary').textContent = valid
+    ? t('Half of a coin sells once its price has stayed {drop} below the peak for {confirm} min, the rest at {second}. Now: {now}.',
+      { drop: fallPercent(value / 100), second: fallPercent((value / 100) * g.secondStopFactor), confirm, now: fallPercent(g.dropFraction) })
+    : t('The fall must be from 2% to 20%, to one decimal place.');
+  // A smaller fall can put a coin below its new stops at once: half of it sells after the confirmation, or all of it when
+  // the price is below the second stop too (its confirmation runs at the same time).
+  const under = (c, f) => valid && c.mid !== null && c.peak !== null && c.mid <= c.peak * (1 - (value / 100) * f);
+  const all = g.coins.filter((c) => under(c, g.secondStopFactor)).map((c) => c.symbol);
+  const half = g.coins.filter((c) => c.stage === 0 && under(c, 1) && !all.includes(c.symbol)).map((c) => c.symbol);
+  const warning = document.getElementById('guard-warning');
+  warning.hidden = all.length + half.length === 0;
+  warning.textContent = [
+    all.length ? t('{coins}: already below both new stops, so all of it sells in about {confirm} min unless the price recovers.', { coins: all.join(', '), confirm }) : null,
+    half.length ? t('{coins}: already below the new stop, so half of it sells in {confirm} min unless the price recovers.', { coins: half.join(', '), confirm }) : null,
+  ].filter(Boolean).join(' ');
+  document.getElementById('guard-error').hidden = true;
+  document.getElementById('guard-send').disabled = !valid;
+  document.getElementById('guard-dialog').showModal();
 }
 
-async function sendPair(event) {
+async function sendGuard(event) {
   event.preventDefault();
-  const form = document.getElementById('pair-form');
-  const body = { id: pairChoice.id, action: pairChoice.action, symbol: pairChoice.symbol, tradingMode: pairChoice.mode };
-  const note = form.elements.note.value.trim();
-  if (note) body.note = note;
-  const error = document.getElementById('pair-error');
-  if (pairChoice.mode === 'live') {
-    if (!form.elements.confirmLive.checked) {
-      error.textContent = t('Tick the box first: this changes real-money trading.');
-      error.hidden = false;
-      return;
-    }
-    body.confirmLive = true;
+  const form = document.getElementById('guard-dialog-form');
+  const error = document.getElementById('guard-error');
+  if (!form.elements.confirmLive.checked) {
+    error.textContent = t('Tick the box first: this changes when your real coins are sold.');
+    error.hidden = false;
+    return;
   }
-  const send = document.getElementById('pair-send');
+  const body = { id: guardChoice.id, dropPercent: guardChoice.dropPercent, confirmLive: form.elements.confirmLive.checked };
+  const send = document.getElementById('guard-send');
   const label = send.textContent;
   send.disabled = true;
   for (const input of form.querySelectorAll('input')) input.disabled = true; // from the first send on, a retry sends the same request
   send.textContent = t('Sending…');
   try {
-    const response = await api('/api/owner/pair-requests', {
+    const response = await api('/api/owner/guard-requests', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-cix-request': '1' },
       body: JSON.stringify(body),
     });
     const answer = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(answer.error ? t(answer.error) : t('The dashboard answered {status}.', { status: response.status }));
-    document.getElementById('pair-dialog').close();
-    trackPair(answer.request);
+    document.getElementById('guard-dialog').close();
+    state.guardEdited = false;
+    trackGuard(answer.request);
   } catch (e) {
     if (e instanceof SignedOut) { signedOut(); return; }
     error.textContent = t('Not confirmed: {error} Send again to retry: it stays the same, single request.', { error: e.message });
@@ -918,235 +452,33 @@ async function sendPair(event) {
   }
 }
 
-/** Follows a pair change until the engine has decided it (it checks requests every 30 seconds). */
-function trackPair(item) {
-  state.pairPending = true;
+/** Follows a new fall until the engine has applied or refused it (it checks these requests every 10 seconds). */
+function trackGuard(item) {
+  state.guardPending = true;
+  if (state.view) renderGuard(state.view);
   const started = Date.now();
-  const label = t(item.action === 'remove' ? 'Removing {symbol}' : 'Adding {symbol}', { symbol: item.symbol });
-  requestStatus(t('{label}: sent, waiting for the engine…', { label }), 'pending');
-  refreshPairs();
-  const timer = setInterval(async () => {
-    const stop = (text, tone) => {
-      clearInterval(timer);
-      state.pairPending = false;
-      requestStatus(text, tone);
-      refresh(); // the engine's status and the pairs: the Coins table shows the change at once, then its first scan
-      if (state.tab !== 'coins') refreshPairs();
-    };
-    if (Date.now() - started > 5 * 60_000) { stop(t('{label}: no answer after 5 minutes; see Your pair changes.', { label }), 'warn'); return; }
-    try {
-      const response = await api(`/api/owner/pair-requests/${encodeURIComponent(item.createdAt.slice(0, 10))}/${encodeURIComponent(item.id)}?mode=${encodeURIComponent(item.tradingMode ?? 'paper')}`);
-      if (!response.ok) return; // not readable yet, or offline for a moment
-      const it = await response.json();
-      if (it.status === 'new') return;
-      stop(`${label}: ${t(it.status)}. ${it.detail ? engineSays(it.detail, it.detailRu) : ''}`.trim(), it.status === 'accepted' ? 'ok' : 'bad');
-    } catch (error) {
-      if (error instanceof SignedOut) { clearInterval(timer); signedOut(); }
-    }
-  }, POLL_MS * 2);
-}
-
-// --- Pause and Resume (ADR-0018): a trading-control request for the mode on screen; live needs the box ticked ----------
-
-/** The Trading tile's button: Pause while trading, Resume while halted, nothing until the engine reports either. */
-function renderControl(view) {
-  const button = document.getElementById('control-open');
-  const halted = view.engine?.halted;
-  button.hidden = !state.viewer.signedIn || (halted !== true && halted !== false);
-  button.textContent = halted ? t('Resume') : t('Pause');
-  button.disabled = !!state.controlPending;
-}
-
-let controlChoice = null;
-
-function openControl() {
-  const view = state.view;
-  if (!view || view.mode !== state.mode || state.controlPending) return;
-  const e = view.engine;
-  const action = e.halted ? 'resume' : 'pause';
-  const live = view.mode === 'live';
-  // Resume names the halt on screen (its start and any later cause): the engine refuses it if the halt has changed since.
-  controlChoice = { action, mode: view.mode, id: crypto.randomUUID(), haltSince: e.haltedSince ?? null, haltAlsoAt: e.haltAlsoAt ?? null };
-  const form = document.getElementById('control-form');
-  form.reset();
-  for (const input of form.querySelectorAll('input')) input.disabled = false;
-  document.getElementById('control-title').textContent = action === 'pause'
-    ? (live ? t('Pause live trading (real money)') : t('Pause paper trading'))
-    : (live ? t('Resume live trading (real money)') : t('Resume paper trading'));
-  document.getElementById('control-summary').textContent = action === 'pause'
-    ? t('The engine cancels open orders and refuses every new one, sells at a stop or target included, until you press Resume. Coins you hold stay held. The pause and your note go in the journal.')
-    : t('The engine releases the halt shown here ({category}). The risk limits still apply, and the automatic checks can halt trading again. If the halt has changed since this page showed it, the engine refuses and says why.',
-      { category: [e.haltCategory, e.haltAlsoCategory].filter(Boolean).map((c) => t(c)).join(' ') || '–' });
-  document.getElementById('control-live').hidden = !live;
-  document.getElementById('control-send').textContent = action === 'pause' ? t('Pause trading') : t('Resume trading');
-  document.getElementById('control-error').hidden = true;
-  document.getElementById('control-send').disabled = false;
-  document.getElementById('control-dialog').showModal();
-}
-
-async function sendControl(event) {
-  event.preventDefault();
-  const form = document.getElementById('control-form');
-  const error = document.getElementById('control-error');
-  const body = { id: controlChoice.id, action: controlChoice.action, tradingMode: controlChoice.mode };
-  if (controlChoice.action === 'resume') Object.assign(body, { haltSince: controlChoice.haltSince, haltAlsoAt: controlChoice.haltAlsoAt });
-  if (controlChoice.mode === 'live') {
-    if (!form.elements.confirmLive.checked) {
-      error.textContent = t('Tick the box first: this changes real-money trading.');
-      error.hidden = false;
-      return;
-    }
-    body.confirmLive = true;
-  }
-  const note = form.elements.note.value.trim();
-  if (note) body.note = note;
-  const send = document.getElementById('control-send');
-  const label = send.textContent;
-  send.disabled = true;
-  for (const input of form.querySelectorAll('input')) input.disabled = true; // from the first send on, a retry sends the same request
-  send.textContent = t('Sending…');
-  try {
-    const response = await api('/api/owner/control-requests', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-cix-request': '1' },
-      body: JSON.stringify(body),
-    });
-    const answer = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(answer.error ? t(answer.error) : t('The dashboard answered {status}.', { status: response.status }));
-    document.getElementById('control-dialog').close();
-    trackControl(answer.request);
-  } catch (e) {
-    if (e instanceof SignedOut) { signedOut(); return; }
-    error.textContent = t('Not confirmed: {error} Send again to retry: it stays the same, single request.', { error: e.message });
-    error.hidden = false;
-    send.disabled = false;
-  } finally {
-    send.textContent = label;
-  }
-}
-
-/** Follows Pause or Resume until the engine has decided it (it checks these requests every 10 seconds). */
-function trackControl(item) {
-  state.controlPending = true;
-  if (state.view) renderControl(state.view);
-  const started = Date.now();
-  const label = item.action === 'resume' ? t('Resume') : t('Pause');
+  const label = t('Watchdog');
   requestStatus(t('{label}: sent, waiting for the engine…', { label }), 'pending');
   const timer = setInterval(async () => {
     const stop = (text, tone) => {
       clearInterval(timer);
-      state.controlPending = false;
+      state.guardPending = false;
       requestStatus(text, tone);
-      refresh(); // the Trading tile shows the change
+      refresh(); // the Watchdog panel shows the new fall
     };
-    if (Date.now() - started > 5 * 60_000) { stop(t('{label}: no answer after 5 minutes; the request has expired. Check the Trading tile and press again if needed.', { label }), 'warn'); return; }
+    if (Date.now() - started > 5 * 60_000) { stop(t('{label}: no answer after 5 minutes; the request has expired. Check the Watchdog panel and save again if needed.', { label }), 'warn'); return; }
     try {
-      const response = await api(`/api/owner/control-requests/${encodeURIComponent(item.createdAt.slice(0, 10))}/${encodeURIComponent(item.id)}?mode=${encodeURIComponent(item.tradingMode)}`);
+      const response = await api(`/api/owner/guard-requests/${encodeURIComponent(item.createdAt.slice(0, 10))}/${encodeURIComponent(item.id)}?mode=${encodeURIComponent(state.mode)}`);
       if (!response.ok) return; // not readable yet, or offline for a moment
       const it = await response.json();
       if (it.status === 'new') return;
+        if (it.status === 'accepted' && it.dropFraction !== null) state.guardApplied = { dropFraction: it.dropFraction, at: ms(it.updatedAt) ?? Date.now() };
       stop(`${label}: ${t(it.status)}. ${it.detail ? engineSays(it.detail, it.detailRu) : ''}`.trim(), it.status === 'accepted' ? 'ok' : 'bad');
     } catch (error) {
       if (error instanceof SignedOut) { clearInterval(timer); signedOut(); }
     }
   }, POLL_MS);
 }
-
-// --- The analyst's Run now: an analyst-run request for the mode on screen; live needs the box ticked ------------------------
-
-/** The Analyst tile's button, for the owner: off while a press is being followed or the analyst is running already. */
-function renderAnalystButton(view) {
-  const button = document.getElementById('run-analyst-open');
-  const running = view.jobs?.analyst?.last?.state === 'running';
-  button.hidden = !state.viewer.signedIn;
-  button.textContent = t('Run now');
-  button.disabled = state.analystPending === view.mode || running;
-  button.title = running ? t('The analyst is queued or running now; its view arrives when the run ends.') : t('Ask the analyst for a market view now, outside its schedule');
-}
-
-let analystChoice = null;
-
-function openAnalyst() {
-  const view = state.view;
-  if (!view || view.mode !== state.mode || state.analystPending === view.mode) return;
-  const live = view.mode === 'live';
-  analystChoice = { mode: view.mode, id: crypto.randomUUID() };
-  const form = document.getElementById('run-analyst-form');
-  form.reset();
-  for (const input of form.querySelectorAll('input')) input.disabled = false;
-  document.getElementById('run-analyst-title').textContent = live ? t('Run the live analyst now (real money)') : t('Run the paper analyst now');
-  document.getElementById('run-analyst-summary').textContent = t('The analyst reads the news and the market now, outside its schedule, and records a new market view: risk-off stops new buys, and it can flag coins to avoid. Its next scheduled run comes a full interval after this one. Each run uses your Claude limit, so the engine allows one every 30 minutes at most, and a few a day; it says so if it refuses.');
-  document.getElementById('run-analyst-live').hidden = !live;
-  document.getElementById('run-analyst-error').hidden = true;
-  document.getElementById('run-analyst-send').disabled = false;
-  document.getElementById('run-analyst-dialog').showModal();
-}
-
-async function sendAnalyst(event) {
-  event.preventDefault();
-  const form = document.getElementById('run-analyst-form');
-  const error = document.getElementById('run-analyst-error');
-  const body = { id: analystChoice.id, tradingMode: analystChoice.mode };
-  if (analystChoice.mode === 'live') {
-    if (!form.elements.confirmLive.checked) {
-      error.textContent = t('Tick the box first: this changes real-money trading.');
-      error.hidden = false;
-      return;
-    }
-    body.confirmLive = true;
-  }
-  const send = document.getElementById('run-analyst-send');
-  const label = send.textContent;
-  send.disabled = true;
-  for (const input of form.querySelectorAll('input')) input.disabled = true; // from the first send on, a retry sends the same request
-  send.textContent = t('Sending…');
-  try {
-    const response = await api('/api/owner/analyst-requests', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-cix-request': '1' },
-      body: JSON.stringify(body),
-    });
-    const answer = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(answer.error ? t(answer.error) : t('The dashboard answered {status}.', { status: response.status }));
-    document.getElementById('run-analyst-dialog').close();
-    trackAnalyst(answer.request);
-  } catch (e) {
-    if (e instanceof SignedOut) { signedOut(); return; }
-    error.textContent = t('Not confirmed: {error} Send again to retry: it stays the same, single request.', { error: e.message });
-    error.hidden = false;
-    send.disabled = false;
-  } finally {
-    send.textContent = label;
-  }
-}
-
-/** Follows Run now until the engine has answered it (it checks these requests every 10 seconds). */
-function trackAnalyst(item) {
-  state.analystPending = item.tradingMode; // that mode's button waits; the other mode's stays usable
-  if (state.view) renderAnalystButton(state.view);
-  const started = Date.now();
-  const label = t('Analyst run');
-  requestStatus(t('{label}: sent, waiting for the engine…', { label }), 'pending');
-  const timer = setInterval(async () => {
-    const stop = (text, tone) => {
-      clearInterval(timer);
-      state.analystPending = null;
-      requestStatus(text, tone);
-      refresh(); // the Analyst tile shows the run
-    };
-    if (Date.now() - started > 5 * 60_000) { stop(t('{label}: no answer after 5 minutes; the request has expired. Check the Analyst tile and press again if needed.', { label }), 'warn'); return; }
-    try {
-      const response = await api(`/api/owner/analyst-requests/${encodeURIComponent(item.createdAt.slice(0, 10))}/${encodeURIComponent(item.id)}?mode=${encodeURIComponent(item.tradingMode)}`);
-      if (!response.ok) return; // not readable yet, or offline for a moment
-      const it = await response.json();
-      if (it.status === 'new') return;
-      stop(`${label}: ${t(it.status)}. ${it.detail ? engineSays(it.detail, it.detailRu) : ''}`.trim(), it.status === 'accepted' ? 'ok' : 'bad');
-    } catch (error) {
-      if (error instanceof SignedOut) { clearInterval(timer); signedOut(); }
-    }
-  }, POLL_MS);
-}
-
 async function showJournalDay(day, kind) {
   const { mode } = state;
   try {
@@ -1165,13 +497,12 @@ function renderJournal() {
   const { day, kind, entries } = state.journal;
   renderActivity(entries, kind ? t('No {kind} entries on {day}.', { kind, day }) : t('No entries on {day}.', { day }));
 }
-
 // --- Tabs ---------------------------------------------------------------------------------------------------------------------
 
 // 'stocks' is the mode switch's second button (Crypto | Stocks): its panel has tabs of its own (#stocks-tabs: stocks,
 // stocks-portfolio, …, STOCKS_TABS in stocks.js), and the crypto tabs hide while it shows. state.tab is 'stocks' on any of
 // them, state.stocksTab says which. Crypto is the live engine, the only one since paper trading was dropped (ADR-0028).
-const TABS = ['overview', 'coins', 'strategy', 'activity', 'journal'];
+const TABS = ['overview', 'journal'];
 
 /** The mode switch: Stocks pressed while its panel shows, else Crypto. The crypto badges and tabs hide with Stocks. */
 function renderModeSwitch() {
@@ -1183,7 +514,6 @@ function renderModeSwitch() {
     document.getElementById('stocks-tabs').hidden = !stocksShown;
   }
   document.getElementById('mode-badge').hidden = stocksShown;
-  document.getElementById('strategy-badge').hidden = stocksShown;
 }
 
 /** A press on the mode switch: Stocks opens its panel; Crypto goes back to the crypto tab last open. */
@@ -1196,7 +526,7 @@ function pressMode(mode) {
   if (state.tab === 'stocks') setTab(state.cryptoTab); // loads the crypto view, which wasn't refreshed while Stocks showed
 }
 
-/** Shows one tab's panel. The tab is kept in the address (#coins, #stocks-trades), so a reload or a bookmark opens the same one. */
+/** Shows one tab's panel. The tab is kept in the address (#journal, #stocks-trades), so a reload or a bookmark opens the same one. */
 function setTab(tab, { focus = false } = {}) {
   // A Stocks tab (stocks.js) opens the Stocks panel; an unknown one, or Stocks' while stocks.js failed, the Overview.
   const stocksTab = typeof STOCKS_TABS !== 'undefined' && STOCKS_TABS.includes(tab) ? tab : null;
@@ -1217,12 +547,9 @@ function setTab(tab, { focus = false } = {}) {
   state.tab = name;
   renderModeSwitch();
   if (changed && name === 'stocks' && !state.signedOut) banner(null); // the crypto engine's banner doesn't belong to stocks
-  if (leftStocks) refresh(); // the crypto view wasn't refreshed while Stocks showed; this reads the open tab's data too
-  else if (changed && name === 'strategy') refreshStrategies(); // read only while the tab is open
-  else if (changed && name === 'coins') refreshPairs();
+  if (leftStocks) refresh(); // the crypto view wasn't refreshed while Stocks showed
   if (stocksTab) showStocksTab(stocksTab); // stocks.js: its own tabs' parts
   if (changed && name === 'stocks') refreshStocks(); // stocks.js: the stocks advisor's advice, read only (ADR-0023)
-  if (changed && name === 'activity' && state.activity) renderVolume(state.activity); // drawn hidden, it had no width
 }
 
 function setupTabs() {
@@ -1291,11 +618,6 @@ function setLang(lang) {
   if (state.view && crypto) renderDashboard(state.view);
   else if (!state.signedOut && !(state.loadError && crypto)) document.getElementById('updated').textContent = t('Loading…');
   if (state.journal) renderJournal();
-  if (state.activity) renderVolume(state.activity);
-  if (state.strategies) renderStrategies(state.strategies);
-  if (state.strategiesError) renderStrategiesError();
-  if (state.pairs) renderPairs(state.pairs);
-  if (state.pairsError) renderPairsError();
   if (typeof renderStocks === 'function' && (stocks.answer || stocks.error)) renderStocks(); // stocks.js failing mustn't stop the page
   if (state.signedOut) signedOut();
   else if (state.loadError && crypto) {
@@ -1329,33 +651,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     state.journal = null;
     refresh();
   });
-  let period = 'day';
-  try { period = ['day', 'week', 'month'].includes(localStorage.getItem('cix-period')) ? localStorage.getItem('cix-period') : 'day'; } catch { /* default */ }
-  state.period = period;
-  for (const button of document.querySelectorAll('[data-period]')) {
-    button.setAttribute('aria-pressed', String(button.dataset.period === period));
-    button.addEventListener('click', () => setPeriod(button.dataset.period));
-  }
   setupTabs();
-  document.getElementById('strategy-form').addEventListener('submit', sendStrategy);
-  document.getElementById('strategy-cancel').addEventListener('click', () => document.getElementById('strategy-dialog').close());
-  document.getElementById('pairs-add').addEventListener('submit', (event) => {
-    event.preventDefault();
-    openPair('add', document.getElementById('pairs-choice').value);
-  });
-  document.getElementById('pair-form').addEventListener('submit', sendPair);
-  document.getElementById('pair-cancel').addEventListener('click', () => document.getElementById('pair-dialog').close());
-  document.getElementById('control-open').addEventListener('click', openControl);
-  document.getElementById('control-form').addEventListener('submit', sendControl);
-  document.getElementById('control-cancel').addEventListener('click', () => document.getElementById('control-dialog').close());
-  document.getElementById('run-analyst-open').addEventListener('click', openAnalyst);
-  document.getElementById('run-analyst-form').addEventListener('submit', sendAnalyst);
-  document.getElementById('run-analyst-cancel').addEventListener('click', () => document.getElementById('run-analyst-dialog').close());
-  let resized = null;
-  window.addEventListener('resize', () => { // the chart is drawn to its width
-    clearTimeout(resized);
-    resized = setTimeout(() => { if (state.activity && state.tab === 'activity') renderVolume(state.activity); }, 200);
-  });
+  document.getElementById('guard-form').addEventListener('submit', (event) => { event.preventDefault(); openGuard(); });
+  document.getElementById('guard-drop').addEventListener('input', () => { state.guardEdited = true; }); // a refresh keeps what the owner typed
+  document.getElementById('guard-dialog-form').addEventListener('submit', sendGuard);
+  document.getElementById('guard-cancel').addEventListener('click', () => document.getElementById('guard-dialog').close());
   await loadViewer();
   renderModeSwitch();
   renderModeBadge();

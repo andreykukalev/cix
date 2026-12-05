@@ -39,6 +39,7 @@ const {
   controlRequestDocument, controlRequestItem, analystRequestDocument, analystRequestItem, ANALYST_REQUEST_TYPE,
 } = require('../controls');
 
+const { guardRequestDocument, guardRequestItem, REQUEST_TYPE: GUARD_REQUEST_TYPE } = require('../guard');
 const { stocksReader, stocksView } = require('../stocks');
 const { latestSwitch, advisorState, switchValue, switchDocument, CONTAINER: SWITCH_CONTAINER } = require('../stocksSwitch');
 const { forget } = require('../answerCache');
@@ -187,6 +188,20 @@ async function createAnalystRequest(request, context) {
     if (!stored) return respond(200, { result, request: analystRequestItem(doc) });
     return sameRequest(stored, doc, [])
       ? respond(200, { result, request: analystRequestItem(stored) })
+      : respond(409, { error: DIFFERENT });
+  });
+}
+
+/** The Watchdog fall (ADR-0033): a guard-settings request the live engine takes and applies from its next quote. */
+async function createGuardRequest(request, context) {
+  return ownerOnly(request, context, 'Watchdog setting', async () => {
+    const doc = guardRequestDocument(await readBody(request), Date.now());
+    const { result, stored } = await createInMode(doc);
+    context.log(`Owner Watchdog setting ${result}: ${doc.dropFraction} (${doc.id})`);
+    if (result === 'created') return respond(201, { result, request: guardRequestItem(doc) });
+    if (!stored) return respond(200, { result, request: guardRequestItem(doc) });
+    return sameRequest(stored, doc, ['dropFraction'])
+      ? respond(200, { result, request: guardRequestItem(stored) })
       : respond(409, { error: DIFFERENT });
   });
 }
@@ -428,6 +443,28 @@ app.http('owner-analyst-request', {
   }),
 });
 
+app.http('owner-guard-requests', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'owner/guard-requests',
+  handler: createGuardRequest,
+});
+
+app.http('owner-guard-request', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'owner/guard-requests/{day}/{id}',
+  handler: (request, context) => ownerOnly(request, context, 'Watchdog setting lookup', async () => {
+    const mode = modeOf(request);
+    const { day, id } = request.params;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day ?? '') || !/^[0-9a-f-]{36}$/.test(id ?? '')) throw new RangeError('day and id must be a request\'s');
+    requireLiveDatabase(mode);
+    const doc = await getReader(mode).readDocument('requests', id, day);
+    return doc && doc.type === GUARD_REQUEST_TYPE && (doc.tradingMode ?? 'paper') === mode
+      ? respond(200, guardRequestItem(doc)) : respond(404, { error: 'Not there yet.' });
+  }),
+});
+
 app.http('owner-stocks-portfolio', {
   methods: ['POST'],
   authLevel: 'anonymous',
@@ -450,5 +487,5 @@ app.http('owner-stocks-trade', {
 });
 
 module.exports = {
-  createStrategyRequest, createPairRequest, createControlRequest, createAnalystRequest, createStocksPortfolio, createStocksTrade, createStocksSwitch, readBody, ownerOnly,
+  createStrategyRequest, createPairRequest, createControlRequest, createAnalystRequest, createGuardRequest, createStocksPortfolio, createStocksTrade, createStocksSwitch, readBody, ownerOnly,
 };

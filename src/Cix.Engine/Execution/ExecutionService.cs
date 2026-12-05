@@ -30,7 +30,9 @@ public sealed record ExecutionResult(ExecutionStatus Status, string Rule, string
 /// What a stop-loss sell can take now: the free coins above the exchange minimum, and whether a position is still held at all
 /// (free or reserved by an open order). Coins held but not free are an order to cancel, not a finished exit.
 /// </summary>
-public sealed record SellableNow(decimal Sellable, bool HoldsPosition);
+/// <param name="MinimumQuote">The exchange's least order value on the pair, when known (0 when not).</param>
+/// <param name="HeldBase">All of the coin held, free and reserved.</param>
+public sealed record SellableNow(decimal Sellable, bool HoldsPosition, decimal MinimumQuote = 0m, decimal HeldBase = 0m);
 
 /// <summary>The account as <see cref="ExecutionService.RunExclusiveAsync"/> sees it: fresh reads, and orders sent but not settled.</summary>
 public sealed record ExclusiveView(
@@ -259,6 +261,9 @@ public sealed partial class ExecutionService : IActiveSymbolSource
     /// <summary>Whether the engine sent an order with this client order ID that it hasn't yet seen finish.</summary>
     public bool IsWorkingOrder(string clientOrderId) => _store.Current.Known.Contains(clientOrderId, StringComparer.Ordinal);
 
+    /// <summary>The guard's part of the engine state (ADR-0033), or null when it hasn't run.</summary>
+    public Cix.Engine.Guard.GuardState? GuardState => _store.Current.Guard;
+
     /// <summary>Position plans (stop and target by symbol) from the engine state.</summary>
     public IReadOnlyDictionary<string, PositionPlanState> PositionPlanStates => _store.Current.Plans;
 
@@ -406,7 +411,7 @@ public sealed partial class ExecutionService : IActiveSymbolSource
             if (verdict.Order is not { } order)
             {
                 if (countsTowardRejectStreak
-                    && verdict.Rule is not ("kill-switch" or "invalid-order")
+                    && verdict.Rule is not ("kill-switch" or "invalid-order" or RiskGate.GuardOnlyRule)
                     && Interlocked.Increment(ref _consecutiveRejects) >= _safety.MaxConsecutiveRejects)
                     Interlocked.Exchange(ref _streakTripped, 1);
                 LogRejected(_logger, intent.ClientOrderId ?? string.Empty, verdict.Rule, verdict.Reason);
@@ -590,7 +595,9 @@ public sealed partial class ExecutionService : IActiveSymbolSource
         var minimum = Math.Max(pair?.MinOrderSizeQuote ?? 0m, 0.00000001m);
         return new SellableNow(
             snapshot.SellableBaseBySymbol?.GetValueOrDefault(symbol) ?? 0m,
-            snapshot.PositionQuoteBySymbol.GetValueOrDefault(symbol) >= minimum);
+            snapshot.PositionQuoteBySymbol.GetValueOrDefault(symbol) >= minimum,
+            pair?.MinOrderSizeQuote ?? 0m,
+            snapshot.HeldBaseBySymbol?.GetValueOrDefault(symbol) ?? 0m);
     }
 
     /// <summary>
@@ -649,8 +656,11 @@ public sealed partial class ExecutionService : IActiveSymbolSource
         foreach (var order in open.Where(o => o.IsOpen && MarketDataPoller.NormaliseSymbol(o.Symbol) == symbol))
         {
             bool ours;
-            lock (_pending)
-                ours = _usedClientOrderIds.Contains(order.ClientOrderId);
+            if (OwnOrdersOnly)
+                ours = IsOwn(order); // the guard: the owner's dashboard-request orders are theirs (ADR-0033)
+            else
+                lock (_pending)
+                    ours = _usedClientOrderIds.Contains(order.ClientOrderId);
             if (!ours || !_lease.IsHeld)
                 continue;
             try
@@ -731,8 +741,9 @@ public sealed partial class ExecutionService : IActiveSymbolSource
                 return new KillSwitchResult(newly, 0, ["(open orders could not be listed)"]);
             }
 
-            // Orders sent moments ago may not be listed yet: cancel those by their venue ID too.
-            var targets = open.Where(o => o.IsOpen).Select(o => o.VenueOrderId).ToHashSet(StringComparer.Ordinal);
+            // Orders sent moments ago may not be listed yet: cancel those by their venue ID too. The guard leaves the owner's own
+            // orders alone (ADR-0033): the account is theirs, and the engine only answers for what it placed.
+            var targets = open.Where(o => o.IsOpen && (!OwnOrdersOnly || IsOwn(o))).Select(o => o.VenueOrderId).ToHashSet(StringComparer.Ordinal);
             lock (_pending)
             {
                 foreach (var pending in _pending.Values)
@@ -818,7 +829,7 @@ public sealed partial class ExecutionService : IActiveSymbolSource
         try
         {
             var open = await _exchange.GetOpenOrdersAsync(null, cancellationToken).ConfigureAwait(false);
-            var targets = open.Where(o => o.IsOpen && o.Side == OrderSide.Buy).Select(o => o.VenueOrderId).ToHashSet(StringComparer.Ordinal);
+            var targets = open.Where(o => o.IsOpen && o.Side == OrderSide.Buy && (!OwnOrdersOnly || IsOwn(o))).Select(o => o.VenueOrderId).ToHashSet(StringComparer.Ordinal);
             lock (_pending)
             {
                 foreach (var p in _pending.Values.Where(p => p.Order.Side == OrderSide.Buy && p.VenueOrderId is not null))
@@ -848,6 +859,61 @@ public sealed partial class ExecutionService : IActiveSymbolSource
         {
             _lock.Release();
         }
+    }
+
+    /// <summary>
+    /// Whether the kill switch and the drawdown halt cancel only the orders the engine placed: true for the guard (ADR-0033),
+    /// whose account is the owner's, so their own orders are never the engine's to cancel.
+    /// </summary>
+    public bool OwnOrdersOnly => _gate.ProtectiveOnly;
+
+    /// <summary>
+    /// Whether the engine placed <paramref name="order"/> on its own account: its client order ID is one the engine sent, and
+    /// not for one of the owner's dashboard requests (whose orders are the owner's).
+    /// </summary>
+    private bool IsOwn(ExchangeOrder order)
+    {
+        lock (_pending)
+        {
+            if (!_usedClientOrderIds.Contains(order.ClientOrderId))
+                return false;
+        }
+
+        return !_store.Current.SentOrders.Any(o => string.Equals(o.ClientOrderId, order.ClientOrderId, StringComparison.Ordinal)
+            && o.Source is { } source && source.StartsWith("manual", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Cancels every open order the engine placed, on any pair, read fresh from the exchange: when the engine starts as the
+    /// guard (ADR-0033), so an order left from its trading days (a resting target sell) doesn't hold the owner's coins. The
+    /// owner's own orders are left alone. Returns how many were cancelled, or null when this engine doesn't hold the lease
+    /// (another engine may own them), so nothing was tried.
+    /// </summary>
+    /// <exception cref="ExchangeException">Open orders couldn't be listed.</exception>
+    public async Task<int?> CancelAllOwnOrdersAsync(CancellationToken cancellationToken)
+    {
+        if (!_lease.IsHeld)
+            return null;
+        var open = await _exchange.GetOpenOrdersAsync(null, cancellationToken).ConfigureAwait(false);
+        var cancelled = 0;
+        foreach (var order in open.Where(o => o.IsOpen && IsOwn(o)))
+        {
+            if (!_lease.IsHeld)
+                return null; // another engine may own these now
+            try
+            {
+                if (await _exchange.CancelOrderAsync(order.VenueOrderId, cancellationToken).ConfigureAwait(false))
+                    cancelled++;
+            }
+            catch (ExchangeException ex)
+            {
+                LogCancelFailed(_logger, order.VenueOrderId, ex.Message);
+            }
+        }
+
+        if (cancelled > 0)
+            ClearCaches();
+        return cancelled;
     }
 
     /// <summary>Owner only: resumes trading. Never exposed as an agent tool.</summary>

@@ -1729,7 +1729,7 @@ $newStocks = @{
   'ad signed-in-user'       = '{"id":"11111111-2222-3333-4444-555555555555","mail":"owner@example.com"}'
   'acr list'                = '[{"name":"crcixdevabc123","tags":{"cix-environment":"dev"}}]'
   'resource list'           = '[]'
-  'consumption budget list' = '[]'
+  'consumption budget list' = '[{"name":"budget-cix-stocks"}]' # in place: a budget start in a past month is refused only for a new budget, so these checks don't depend on the date
   'deployment sub create'   = "{`"properties`":{`"outputs`":{`"cosmosAccountName`":{`"value`":`"cosmos-cix-stocks-x`"},`"cosmosEndpoint`":{`"value`":`"$stocksEndpoint`"},`"databaseName`":{`"value`":`"cix-stocks`"},`"keyVaultName`":{`"value`":`"kvcixstocksx`"},`"registryName`":{`"value`":`"crcixdevabc123`"},`"jobName`":{`"value`":`"caj-cix-stocks-daily`"}}}}"
   'keyvault secret list'    = '[]'
   'group show'              = '{"name":"rg-cix-stocks","tags":{"cix-component":"stocks"}}'
@@ -1982,7 +1982,10 @@ if (-not (Test-Path (Join-CixPath $repo 'secrets' 'claude_token'))) {
 }
 
 Check 'provision.ps1 on dev previews CIX with no database, claims none and writes no engine settings' {
-  $r = Invoke-WithFakeAz @{ GroupExists = 'true'; CosmosAccounts = $sharedAccount; GroupList = '[]'; DatabaseExists = $true; Extra = $agentsFake } {
+  # dev's budget is in place: a budget start in a past month is refused only for a new budget, so this check doesn't depend on the date
+  $devFake = @{}; foreach ($k in $agentsFake.Keys) { $devFake[$k] = $agentsFake[$k] }
+  $devFake['consumption budget'] = '[{"name":"budget-cix-dev"}]'
+  $r = Invoke-WithFakeAz @{ GroupExists = 'true'; CosmosAccounts = $sharedAccount; GroupList = '[]'; DatabaseExists = $true; Extra = $devFake } {
     & (Join-Path $azureTools 'provision.ps1') -Environment dev -WhatIfOnly
   }
   if ($r.Error) { throw $r.Error }

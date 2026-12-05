@@ -3,6 +3,7 @@
 // so it is tested on its own. Amounts arrive as strings (the engine writes decimals as strings to keep them exact) and are
 // passed through as strings for display; only the drawdown percentage is computed here, for display.
 
+const { guardView } = require('./guard');
 const { briefing } = require('./briefing');
 const { explain } = require('./explain');
 
@@ -320,6 +321,8 @@ function summarize(input, now) {
         protected: p.stopLoss !== undefined && p.stopLoss !== null,
       })),
     },
+    // Watchdog (ADR-0033): the fall that sells, the guarded coins and the guard's sales; null before the guard.
+    guard: guardView(status, entries),
     briefing: briefing(status, [...entries, ...(input.marketViews ?? [])], now),
     agents: agentsSummary(entries, now),
     jobs: agentJobs(entries, now),

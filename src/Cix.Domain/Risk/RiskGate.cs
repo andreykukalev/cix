@@ -33,12 +33,17 @@ public sealed class RiskGate
     private readonly RiskLimits _limits;
     private readonly TimeProvider _time;
     private readonly TradableSymbols? _tradable;
+    private readonly bool _protectiveOnly;
 
     /// <param name="tradable">
     /// The watched pairs, which the owner changes at run time within <paramref name="limits"/>. Without it, nothing can be
     /// traded: a gate never falls back to a wider list than the engine watches.
     /// </param>
-    public RiskGate(RiskLimits limits, TimeProvider? time = null, TradableSymbols? tradable = null)
+    /// <param name="protectiveOnly">
+    /// True for the guard (ADR-0033): the engine only sells at its stops, so every order but a protective exit is refused,
+    /// whoever sends it: no buy, and no other sell of the owner's coins.
+    /// </param>
+    public RiskGate(RiskLimits limits, TimeProvider? time = null, TradableSymbols? tradable = null, bool protectiveOnly = false)
     {
         var errors = limits.Validate();
         if (errors.Count > 0)
@@ -49,7 +54,14 @@ public sealed class RiskGate
         if (tradable is not null && !ReferenceEquals(tradable.Limits, limits))
             throw new ArgumentException("The tradable list must follow the gate's own limits.", nameof(tradable));
         _tradable = tradable;
+        _protectiveOnly = protectiveOnly;
     }
+
+    /// <summary>The rule a guard's gate refuses every order but a protective exit with (ADR-0033).</summary>
+    public const string GuardOnlyRule = "guard-only";
+
+    /// <summary>Whether this gate lets only protective exits through: the guard's (ADR-0033).</summary>
+    public bool ProtectiveOnly => _protectiveOnly;
 
     /// <summary>
     /// The most orders of any kind in the last minute at which a protective exit is still allowed: 20 coins, each with 5 quick
@@ -77,6 +89,10 @@ public sealed class RiskGate
         // A halt stops new risk, never the stop-loss that takes risk off: it can only sell what is held, and can't rest.
         if (portfolio.KillSwitchEngaged && !intent.IsProtectiveExit)
             return RiskVerdict.Reject("kill-switch", "The kill switch is engaged; no orders are allowed.");
+
+        // The guard only sells at its stops: no buy and no other sell, from an agent, a request or anything else (ADR-0033).
+        if (_protectiveOnly && !intent.IsProtectiveExit)
+            return RiskVerdict.Reject(GuardOnlyRule, "The engine is a guard: it places only its own stop-loss sells.");
 
         // Both: on the watched list of the moment, and permitted by the owner's limits file (a list can never widen it).
         if (_tradable?.Contains(intent.Symbol) != true || !_limits.Permits(intent.Symbol))

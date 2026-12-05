@@ -3,6 +3,7 @@ using Cix.Engine;
 using Cix.Engine.AgentRuns;
 using Cix.Engine.Analysis;
 using Cix.Engine.Execution;
+using Cix.Engine.Guard;
 using Cix.Engine.Manual;
 using Cix.Engine.MarketData;
 using Cix.Engine.Paper;
@@ -41,10 +42,21 @@ var limits = RiskLimitsOptions.LoadFor(mode, AppContext.BaseDirectory, builder.C
 // within the limits file's one rule (a quote currency and a cap). No pair list lives in configuration.
 var tradable = new TradableSymbols(limits);
 
+// The guard (ADR-0033): the engine only sells. It keeps the guarded coins' trailing stops and runs no strategy, scan or agents,
+// and its risk gate refuses every buy, whoever sends it.
+var guard = builder.Configuration.GetSection(GuardOptions.SectionName).Get<GuardOptions>() ?? new GuardOptions();
+guard.Validate();
+// The trading engine's stops still apply to whole balances (PositionPlans' journal fallback, ADR-0033): with real money,
+// only the guard may run.
+if (mode == TradingMode.Live && !guard.Enabled)
+    throw new InvalidOperationException("Real-money mode runs only as the guard (Guard:Enabled, ADR-0033).");
+if (guard.Enabled && guard.GuardedSymbols.FirstOrDefault(s => !limits.Permits(s)) is { } unguardable)
+    throw new InvalidOperationException($"Guard:Symbols has {unguardable}, which the limits file doesn't permit: the guard couldn't sell it.");
+
 // Fails fast if configured limits exceed the hard ceilings.
 builder.Services.AddSingleton(limits);
 builder.Services.AddSingleton(tradable);
-builder.Services.AddSingleton(new RiskGate(limits, tradable: tradable));
+builder.Services.AddSingleton(new RiskGate(limits, tradable: tradable, protectiveOnly: guard.Enabled));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton(new TradingContext(mode));
 
@@ -87,7 +99,11 @@ builder.Services.AddCixExecution(
     durableState: cosmos.Enabled);
 
 // The engine's own stop-loss exits: checked on every quote and sold at once, whatever the strategy, the agents or a pause do.
-builder.Services.AddCixProtection(builder.Configuration.GetSection(ProtectionOptions.SectionName).Get<ProtectionOptions>() ?? new ProtectionOptions());
+// As the guard, the stops are the guard's trailing ones alone: no plan or old buy in the journal sets one.
+var protection = builder.Configuration.GetSection(ProtectionOptions.SectionName).Get<ProtectionOptions>() ?? new ProtectionOptions();
+if (guard.Enabled)
+    builder.Services.AddCixGuard(guard);
+builder.Services.AddCixProtection(protection, guard: guard.Enabled);
 
 // The MCP tool server: agents' only way in. Loopback only (operator tools need the key from user secrets), or in Azure
 // Entra tokens from the agent jobs' managed identities, with no operator tools (ADR-0013).
@@ -106,7 +122,7 @@ builder.Services.AddCixAnalyst(
     strategyOptions);
 
 // Deterministic scans of the universe every few minutes; signals are journaled and served by scan_market. Never trades.
-builder.Services.AddCixScanner(scanner, universe);
+builder.Services.AddCixScanner(scanner, universe, run: !guard.Enabled);
 
 // The owner's manual buy and sell requests from the dashboard (ADR-0011): every order still goes through the risk gate.
 builder.Services.AddCixManualRequests(
@@ -116,8 +132,12 @@ builder.Services.AddCixManualRequests(
 builder.Services.AddCixStatus();
 
 // In Azure the engine decides when the agents run and queues each run for its job (ADR-0013); Compose keeps its shell loops.
+// The guard runs no agents: nothing is queued, so the trader and analyst jobs never start.
+var agentRuns = builder.Configuration.GetSection(AgentRunOptions.SectionName).Get<AgentRunOptions>() ?? new AgentRunOptions();
+if (guard.Enabled)
+    agentRuns.Mode = AgentRunMode.Off;
 builder.Services.AddCixAgentRuns(
-    builder.Configuration.GetSection(AgentRunOptions.SectionName).Get<AgentRunOptions>() ?? new AgentRunOptions(),
+    agentRuns,
     toolServer.Auth,
     durableState: cosmos.Enabled);
 

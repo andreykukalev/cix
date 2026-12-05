@@ -46,7 +46,29 @@ public sealed record EngineStatus(
     StrategySelectionStatus? StrategySelection = null,
     string? HaltAlsoCategory = null,
     DateTimeOffset? HaltAlsoAt = null,
-    ProtectionStatus? Protection = null);
+    ProtectionStatus? Protection = null,
+    GuardStatus? Guard = null);
+
+/// <summary>
+/// The guard, Watchdog on the dashboard (ADR-0033): the fall from the peak that sells the first half, who set it and when, and
+/// each guarded coin the account holds with its peak and stops. Absent when the engine isn't the guard.
+/// </summary>
+/// <param name="DropFraction">As a fraction: 0.1 = 10%. The rest sells at <paramref name="SecondStopFactor"/> times it.</param>
+/// <param name="ConfirmForSeconds">How long the mid must stay at or below a stop before it sells.</param>
+/// <param name="Waiting">Guarded pairs held but without a fresh price, so not guarded until they have one.</param>
+/// <param name="SetBy">Who set it; null while the configured default applies.</param>
+/// <param name="Symbols">The guarded pairs, held or not.</param>
+/// <param name="RefreshedAt">When the stops were last worked out from the balances.</param>
+public sealed record GuardStatus(
+    decimal DropFraction,
+    string? SetBy,
+    DateTimeOffset? SetAt,
+    IReadOnlyList<string> Symbols,
+    DateTimeOffset? RefreshedAt,
+    IReadOnlyList<Cix.Engine.Guard.GuardCoinView> Coins,
+    decimal SecondStopFactor = Cix.Engine.Guard.GuardOptions.SecondStopFactor,
+    int ConfirmForSeconds = 0,
+    IReadOnlyList<string>? Waiting = null);
 
 /// <summary>
 /// The engine's stop-loss exits (<see cref="ProtectionService"/>), which run whatever the strategy, the agents or a halt do.
@@ -203,7 +225,8 @@ public sealed partial class EngineStatusService(
     StrategySelectionService? selection = null,
     TradableSymbols? tradable = null,
     Journal.IJournal? journal = null,
-    ProtectionService? protection = null) : BackgroundService
+    ProtectionService? protection = null,
+    Cix.Engine.Guard.GuardService? guard = null) : BackgroundService
 {
     public static readonly TimeSpan Interval = TimeSpan.FromMinutes(1);
 
@@ -279,7 +302,17 @@ public sealed partial class EngineStatusService(
             selection?.Status,
             kill.Engaged && kill.AlsoAt is not null ? HaltCategoryFor(kill.AlsoBy) : null,
             kill.Engaged ? kill.AlsoAt : null,
-            protection is null ? null : new ProtectionStatus(protection.Armed.Count, protection.ArmedAt, protection.Exiting, protection.Blocked));
+            protection is null ? null : new ProtectionStatus(protection.Armed.Count, protection.ArmedAt, protection.Exiting, protection.Blocked),
+            GuardView());
+    }
+
+    private GuardStatus? GuardView()
+    {
+        if (guard is null)
+            return null;
+        var saved = execution.GuardState;
+        return new GuardStatus(guard.DropFraction, saved?.SetBy, saved?.SetAt, guard.Symbols, guard.RefreshedAt, guard.Coins,
+            ConfirmForSeconds: (int)guard.ConfirmFor.TotalSeconds, Waiting: guard.Waiting);
     }
 
     private FiltersStatus? Filters()
