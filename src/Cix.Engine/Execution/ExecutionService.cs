@@ -656,8 +656,11 @@ public sealed partial class ExecutionService : IActiveSymbolSource
         foreach (var order in open.Where(o => o.IsOpen && MarketDataPoller.NormaliseSymbol(o.Symbol) == symbol))
         {
             bool ours;
-            lock (_pending)
-                ours = _usedClientOrderIds.Contains(order.ClientOrderId);
+            if (OwnOrdersOnly)
+                ours = IsOwn(order); // the guard: the owner's dashboard-request orders are theirs (ADR-0033)
+            else
+                lock (_pending)
+                    ours = _usedClientOrderIds.Contains(order.ClientOrderId);
             if (!ours || !_lease.IsHeld)
                 continue;
             try

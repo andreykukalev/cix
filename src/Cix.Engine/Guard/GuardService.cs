@@ -130,6 +130,8 @@ public sealed partial class GuardService : IQuoteListener
     private readonly HashSet<string> _symbols;
     private readonly Lock _gate = new();
     private readonly Lock _saveGate = new();
+    private long _snapshots; // under _gate
+    private long _savedVersion; // under _saveGate
     private readonly Dictionary<string, Tracked> _coins = new(StringComparer.Ordinal);
 
     /// <summary>The last two fresh mids of each guarded pair, armed or not, for the price a coin is armed at.</summary>
@@ -308,18 +310,29 @@ public sealed partial class GuardService : IQuoteListener
     /// The most the exit now selling <paramref name="symbol"/> may sell, given <paramref name="heldNow"/> (all of the coin
     /// the exchange shows held): what is left of the first half at stage 0, and what the guard counted held at stage 1, so
     /// coins the owner buys during an exit aren't sold with it; never more than what either the guard or the exchange
-    /// counts. Null when the guard doesn't hold the coin: the exit then sells nothing. From here until
-    /// <see cref="OnExitEnded"/>, balance reads change nothing for the coin: the exit's own sales come off it when it ends.
+    /// counts. Null when the guard doesn't hold the coin, or <paramref name="stop"/> (the stop the exit is selling at) isn't
+    /// the coin's armed stop now (it was re-armed after a buy, its stage or the drop changed, or the mid is back above): the
+    /// exit then sells nothing. From here until <see cref="OnExitEnded"/>, balance reads change nothing for the coin: the
+    /// exit's own sales come off it when it ends.
     /// </summary>
-    public decimal? MaxSell(string symbol, decimal heldNow)
+    public decimal? MaxSell(string symbol, decimal heldNow, decimal stop)
     {
+        var drop = DropFraction;
+        var now = _time.GetUtcNow();
         lock (_gate)
         {
-            if (!_coins.TryGetValue(MarketDataPoller.NormaliseSymbol(symbol), out var t))
+            if (!_coins.TryGetValue(MarketDataPoller.NormaliseSymbol(symbol), out var t) || ArmedStop(t, drop, now) != stop)
                 return null;
             t.Exiting = true;
             return Quota(t.Coin, Math.Max(0m, heldNow));
         }
+    }
+
+    /// <summary>What an exit of <paramref name="symbol"/> could sell now, given <paramref name="heldNow"/>; null when not held.</summary>
+    public decimal? Share(string symbol, decimal heldNow)
+    {
+        lock (_gate)
+            return _coins.TryGetValue(MarketDataPoller.NormaliseSymbol(symbol), out var t) ? Quota(t.Coin, Math.Max(0m, heldNow)) : null;
     }
 
     /// <summary>What the next exit may sell: the rest of the first half at stage 0, all of it at stage 1.</summary>
@@ -340,7 +353,7 @@ public sealed partial class GuardService : IQuoteListener
         var now = _time.GetUtcNow();
         var drop = DropFraction;
         string? summary = null;
-        Dictionary<string, GuardCoin>? save = null;
+        (Dictionary<string, GuardCoin> Coins, long Version)? save = null;
         lock (_gate)
         {
             if (!_coins.TryGetValue(symbol, out var t))
@@ -367,8 +380,8 @@ public sealed partial class GuardService : IQuoteListener
                 save = Snapshot();
         }
 
-        if (save is not null)
-            Save(save);
+        if (save is { } snapshot)
+            Save(snapshot);
         if (summary is not null)
             LogEvent(_logger, summary);
     }
@@ -399,7 +412,7 @@ public sealed partial class GuardService : IQuoteListener
         var stops = new Dictionary<string, decimal>(StringComparer.Ordinal);
         var waiting = new List<string>();
         var events = new List<(string Summary, Dictionary<string, string> Data)>();
-        Dictionary<string, GuardCoin> coins;
+        (Dictionary<string, GuardCoin> Coins, long Version) snapshot;
         lock (_gate)
         {
             foreach (var symbol in _options.GuardedSymbols)
@@ -494,12 +507,13 @@ public sealed partial class GuardService : IQuoteListener
                 Keep(symbol, t);
             }
 
-            coins = Snapshot();
+            snapshot = Snapshot();
         }
 
+        var (coins, _) = snapshot;
         var before = _store.Current.Guard?.Coins;
         if (!(coins.Count == (before?.Count ?? 0) && coins.All(c => before!.TryGetValue(c.Key, out var was) && was == c.Value)))
-            Save(coins);
+            Save(snapshot);
 
         RefreshedAt = now;
         Volatile.Write(ref _waiting, waiting);
@@ -555,15 +569,26 @@ public sealed partial class GuardService : IQuoteListener
         return since is { } s && now - s >= _options.ConfirmFor && last.Value <= stop ? stop : null;
     }
 
-    private Dictionary<string, GuardCoin> Snapshot() => _coins.ToDictionary(c => c.Key, c => c.Value.Coin, StringComparer.Ordinal);
+    /// <summary>The coins now, numbered so an older snapshot is never saved over a newer one. Called under the gate.</summary>
+    private (Dictionary<string, GuardCoin> Coins, long Version) Snapshot() =>
+        (_coins.ToDictionary(c => c.Key, c => c.Value.Coin, StringComparer.Ordinal), ++_snapshots);
 
-    /// <summary>Saves the coins with the engine state, best-effort: they stay in memory, and the next refresh saves them again.</summary>
-    private void Save(Dictionary<string, GuardCoin> coins)
+    /// <summary>
+    /// Saves the coins with the engine state, best-effort: they stay in memory, and the next refresh saves them again. A
+    /// snapshot older than one already saved is dropped: a refresh's must not undo a sale's.
+    /// </summary>
+    private void Save((Dictionary<string, GuardCoin> Coins, long Version) snapshot)
     {
+        var coins = snapshot.Coins;
         try
         {
             lock (_saveGate)
+            {
+                if (snapshot.Version <= _savedVersion)
+                    return;
                 _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { Coins = coins.Count == 0 ? null : coins } });
+                _savedVersion = snapshot.Version;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {

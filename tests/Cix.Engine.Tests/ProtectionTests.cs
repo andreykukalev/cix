@@ -61,7 +61,7 @@ internal sealed class ProtectionRig
         ProtectionOptions? options = null,
         Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null,
         ProtectionTrigger? trigger = null,
-        Func<string, decimal, decimal?>? maxSell = null,
+        Func<string, decimal, decimal, decimal?>? maxSell = null,
         Action<string, ExitOutcome, decimal>? exitEnded = null)
     {
         Rig = rig;

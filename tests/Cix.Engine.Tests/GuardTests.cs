@@ -385,7 +385,10 @@ public sealed class GuardTests
     {
         var g = new GuardRig(btc: 0.004m);
         await g.RefreshAsync();
-        Assert.Equal(0.002m, g.Guard.MaxSell(Btc, 0.004m)); // an exit starts: half
+        g.Rig.Time.Advance(TimeSpan.FromSeconds(2));
+        g.Guard.OnQuote(new MarketQuote(Btc, 52_995m, 1m, 53_005m, 1m, g.Rig.Time.GetUtcNow())); // the guard alone sees the fall
+        Assert.Null(g.Guard.MaxSell(Btc, 0.004m, 51_000m)); // not the stop it armed: nothing
+        Assert.Equal(0.002m, g.Guard.MaxSell(Btc, 0.004m, 54_000m)); // an exit starts: half
 
         g.Rig.Exchange.ExtraBalances["BTC"] = -0.001m; // its first fill, as two reads show it
         await g.RefreshAsync();
@@ -399,7 +402,7 @@ public sealed class GuardTests
 
         Assert.Equal((0.003m, 0, 60_000m), (g.Coin.Held, g.Coin.Stage, g.Coin.Peak)); // not re-armed "after a buy"
         Assert.Empty(g.GuardEntries("re-armed"));
-        Assert.Equal(0.001m, g.Guard.MaxSell(Btc, 0.003m)); // what is left of the first half
+        Assert.Equal(0.001m, g.Guard.Share(Btc, 0.003m)); // what is left of the first half
     }
 
     [Fact]
@@ -433,7 +436,40 @@ public sealed class GuardTests
 
         Assert.Equal(0.0035m, await g.Protection.Held());
         Assert.Equal((0, 0.0035m), (g.Coin.Stage, g.Coin.Held));
-        Assert.Equal(0.0015m, g.Guard.MaxSell(Btc, 0.0035m)); // the rest of the half, at the first stop
+        Assert.Equal(0.0015m, g.Guard.Share(Btc, 0.0035m)); // the rest of the half, at the first stop
+    }
+
+    [Fact]
+    public async Task OneEmptyReadInAnExit_SellsNothing_AndKeepsTheFirstHalfForTheFirstStop()
+    {
+        var g = new GuardRig(btc: 0.004m);
+        await g.RefreshAsync();
+        g.Rig.Exchange.ExtraBalances["BTC"] = -0.004m; // a read without the coin
+        g.Mid(53_000m);
+
+        Assert.Equal(1, await g.RefreshAsync());
+        Assert.Equal((0, 0.004m), (g.Coin.Stage, g.Coin.Held));
+
+        g.Rig.Exchange.ExtraBalances.Clear();
+        g.Mid(53_000m);
+        Assert.Equal(1, await g.RefreshAsync());
+        Assert.Equal(0.002m, await g.Protection.Held()); // half, at the first stop
+    }
+
+    [Fact]
+    public async Task AnExitAsTheGuard_LeavesTheOwnersDashboardOrdersAlone()
+    {
+        var plain = new Rig(btc: 0.004m); // before the guard: an order of the owner's dashboard request, and one of the engine's
+        Assert.Equal(ExecutionStatus.Placed, (await plain.Execution.PlaceAsync(new OrderIntent(Btc, OrderSide.Sell, 0.001m, 60_500m, "c-owner"),
+            postOnly: false, CancellationToken.None, context: new OrderContext("manual-direct"))).Status);
+        Assert.Equal(ExecutionStatus.Placed, (await plain.Execution.PlaceAsync(new OrderIntent(Btc, OrderSide.Sell, 0.001m, 60_400m, "c-target"),
+            postOnly: false, CancellationToken.None)).Status);
+        var guarded = new Rig(store: plain.Store, paper: plain.Paper, time: plain.Time, protectiveOnly: true);
+
+        Assert.Equal(1, await guarded.Execution.CancelOwnOrdersOnAsync(Btc, CancellationToken.None));
+
+        var open = await plain.Paper.GetOpenOrdersAsync(null, CancellationToken.None);
+        Assert.Equal(["c-owner"], open.Where(o => o.IsOpen).Select(o => o.ClientOrderId));
     }
 
     [Fact]
@@ -442,7 +478,7 @@ public sealed class GuardTests
         var rig = new Rig(btc: 0.002m, protectiveOnly: true);
         var trigger = new ProtectionTrigger(rig.Time, onMid: true);
         var protection = new ProtectionRig(rig, stops: _ => Task.FromResult<IReadOnlyDictionary<string, decimal>?>(new Dictionary<string, decimal>()),
-            trigger: trigger, maxSell: (_, _) => null);
+            trigger: trigger, maxSell: (_, _, _) => null);
         trigger.Set(Btc, 61_000m);
 
         Assert.Equal(1, await protection.Service.RefreshAsync(CancellationToken.None));
@@ -482,7 +518,7 @@ public sealed class GuardTests
 
         var coin = Assert.Single(restarted.Coins);
         Assert.Equal((70_000m, 1, 0.002m, 59_500m), (coin.Peak, coin.Stage, coin.Held, coin.Stop));
-        Assert.Equal(0.002m, restarted.MaxSell(Btc, 0.002m)); // the rest, not half of it
+        Assert.Equal(0.002m, restarted.Share(Btc, 0.002m)); // the rest, not half of it
     }
 
     [Fact]

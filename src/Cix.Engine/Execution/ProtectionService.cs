@@ -215,7 +215,7 @@ public sealed partial class ProtectionService : BackgroundService
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly Func<string?> _strategy;
     private readonly Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? _stops;
-    private readonly Func<string, decimal, decimal?>? _maxSell;
+    private readonly Func<string, decimal, decimal, decimal?>? _maxSell;
     private readonly Action<string, ExitOutcome, decimal>? _exitEnded;
     private readonly ConcurrentDictionary<string, Task<ExitOutcome>> _running = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, BlockedExit> _blocked = new(StringComparer.Ordinal);
@@ -237,7 +237,7 @@ public sealed partial class ProtectionService : BackgroundService
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<string?>? strategy = null,
         Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null,
-        Func<string, decimal, decimal?>? maxSell = null,
+        Func<string, decimal, decimal, decimal?>? maxSell = null,
         Action<string, ExitOutcome, decimal>? exitEnded = null)
     {
         options.Validate();
@@ -378,6 +378,7 @@ public sealed partial class ProtectionService : BackgroundService
         var quotaAsked = false;
         decimal startHeld = 0m, lastHeld = 0m;
         var ended = false;
+        var unread = false; // an order whose fills couldn't be read back: the balance is read again at the end
         LogHit(_logger, symbol, _trigger.PriceOf(hit.Quote), hit.Stop, (hit.DetectedAt - hit.Quote.AsOf).TotalMilliseconds);
 
         try
@@ -397,6 +398,10 @@ public sealed partial class ProtectionService : BackgroundService
                 return await EndAsync(ExitOutcome.NoStop).ConfigureAwait(false); // the source has nothing for this coin to sell
             if (problem == "done")
             {
+                // With a source, nothing held before the share was asked is one balance read: the source judges it, and its
+                // stage stays (a wrong read mustn't skip the first half).
+                if (_maxSell is not null && !quotaAsked)
+                    return await EndAsync(ExitOutcome.NoStop).ConfigureAwait(false);
                 _trigger.Disarm(symbol); // nothing held: a hit still queued, or the next quote, mustn't start an exit for a sold coin
                 return await EndAsync(ExitOutcome.Exited).ConfigureAwait(false);
             }
@@ -490,7 +495,7 @@ public sealed partial class ProtectionService : BackgroundService
                     startHeld = now_.HeldBase;
                     try
                     {
-                        quota = _maxSell(symbol, now_.HeldBase);
+                        quota = _maxSell(symbol, now_.HeldBase, stop);
                     }
 #pragma warning disable CA1031 // no quota is nothing to sell: never all of the owner's coins
                     catch (Exception ex)
@@ -529,6 +534,10 @@ public sealed partial class ProtectionService : BackgroundService
                 if (quote.Bid < floor)
                     return ("spread-too-wide", Inv($"bid {quote.Bid} is below the band floor {floor:0.########} ({_limits.EmergencySlippageFraction:P1} under mid {quote.Mid})"), false);
 
+                // The source's stop may have gone or changed while the coins were counted (a re-arm after a buy): sell nothing.
+                if (_maxSell is not null && _trigger.StopFor(symbol) != stop)
+                    return ("above-stop", null, false);
+
                 tries++;
                 var clientOrderId = Guid.NewGuid().ToString();
                 var sendAt = _time.GetUtcNow();
@@ -562,6 +571,8 @@ public sealed partial class ProtectionService : BackgroundService
                 // what is left, so a resting sell is never mistaken for a finished exit.
                 if (result.Status is ExecutionStatus.Placed or ExecutionStatus.Uncertain && (order is null || order.IsOpen))
                     cancelledOwn = false;
+                if (result.Status is ExecutionStatus.Placed or ExecutionStatus.Uncertain && order is null)
+                    unread = true;
 
                 var (code, why) = result.Status switch
                 {
@@ -674,6 +685,19 @@ public sealed partial class ProtectionService : BackgroundService
             if (tries > 0 || outcome == ExitOutcome.NotConfirmed)
                 await RecordAsync(Source, Inv($"stop-loss exit {symbol}: {outcome.ToString().ToLowerInvariant()}, sold {soldBase} in {tries} tries"), data).ConfigureAwait(false);
             LogEnded(_logger, symbol, outcome.ToString(), soldBase, tries, (endedAt - started).TotalMilliseconds);
+            if (unread && quota is not null)
+            {
+                try
+                {
+                    var after = await _execution.SellableNowAsync(symbol, CancellationToken.None).ConfigureAwait(false);
+                    lastHeld = Math.Min(lastHeld, after.HeldBase); // what the unread fills took off the holding
+                }
+                catch (PortfolioUnavailableException)
+                {
+                    // best-effort: the fills it saw are counted
+                }
+            }
+
             Notify(outcome);
             return outcome;
         }
