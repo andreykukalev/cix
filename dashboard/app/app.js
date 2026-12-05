@@ -311,7 +311,8 @@ function coinState(c, g) {
   const blocked = g.blocked.find((b) => b.symbol === c.symbol);
   if (blocked) return el('span', { class: 'badge bad', text: t('Sale blocked: {problem}', { problem: blocked.problem ?? '–' }) });
   if (c.stop === null || c.mid === null) return el('span', { class: 'muted', text: t('Waiting for a price') });
-  if (c.belowSince) {
+  if (c.armed) return el('span', { class: 'badge bad', text: t('Stop reached: sells at the next order book check') });
+  if (c.belowSince && g.confirmForSeconds > 0) {
     return el('span', { class: 'badge warn', text: t('Below the stop for {time}; sells once that reaches {confirm} min', { time: since(c.belowSince), confirm: Math.round(g.confirmForSeconds / 60) }) });
   }
   return el('span', { class: 'muted', text: t('{distance} above the stop', { distance: fallPercent((c.mid - c.stop) / c.mid) }) });
@@ -360,8 +361,15 @@ function renderGuard(view) {
   alert.hidden = problems.length === 0;
   alert.textContent = problems.join(' ');
   form.hidden = !state.viewer.signedIn;
+  // An applied fall shows at once: the engine's status, written once a minute, catches up with it.
+  if (state.guardApplied && (ms(g.setAt) ?? 0) >= state.guardApplied.at) state.guardApplied = null;
+  const shown = state.guardApplied?.dropFraction ?? g.dropFraction;
+  if (state.guardApplied) {
+    document.getElementById('guard-rule').textContent = t('Applied: half sells at a fall of {drop}, the rest at {second}. This panel shows it within a minute.',
+      { drop: fallPercent(shown), second: fallPercent(shown * g.secondStopFactor) });
+  }
   const input = document.getElementById('guard-drop');
-  if (document.activeElement !== input && !state.guardPending) input.value = String(Number((g.dropFraction * 100).toFixed(1)));
+  if (document.activeElement !== input && !state.guardPending && !state.guardEdited) input.value = String(Number((shown * 100).toFixed(1)));
   document.getElementById('guard-save').disabled = !!state.guardPending;
 
   rows('guard-coins', g.coins, (c) => [
@@ -370,7 +378,7 @@ function renderGuard(view) {
   ], t('No BTC or ETH held: nothing to guard.'));
   rows('guard-events', g.events, (e) => [
     when(e.at), e.symbol ?? '–',
-    el('span', { class: `badge ${e.kind === 'sale' ? 'bad' : ''}`, text: t(GUARD_EVENTS[e.kind] ?? e.kind) }),
+    el('span', { class: `badge ${e.kind === 'sale' && e.sold > 0 ? 'bad' : ''}`, text: t(e.kind === 'sale' && !(e.sold > 0) ? 'No sale' : GUARD_EVENTS[e.kind] ?? e.kind) }),
     td(guardEventText(e), 'why'),
   ], t('No sales or changes in the last 48 hours.'));
 }
@@ -392,13 +400,17 @@ function openGuard() {
     ? t('Half of a coin sells once its price has stayed {drop} below the peak for {confirm} min, the rest at {second}. Now: {now}.',
       { drop: fallPercent(value / 100), second: fallPercent((value / 100) * g.secondStopFactor), confirm, now: fallPercent(g.dropFraction) })
     : t('The fall must be from 2% to 20%, to one decimal place.');
-  // A smaller fall can put a coin below its new stop at once (the first, or the second once half is sold): then it sells
-  // after the confirmation.
-  const below = valid ? g.coins.filter((c) => c.mid !== null && c.peak !== null
-    && c.mid <= c.peak * (1 - (value / 100) * (c.stage === 0 ? 1 : g.secondStopFactor))).map((c) => c.symbol) : [];
+  // A smaller fall can put a coin below its new stops at once: half of it sells after the confirmation, or all of it when
+  // the price is below the second stop too (its confirmation runs at the same time).
+  const under = (c, f) => valid && c.mid !== null && c.peak !== null && c.mid <= c.peak * (1 - (value / 100) * f);
+  const all = g.coins.filter((c) => under(c, g.secondStopFactor)).map((c) => c.symbol);
+  const half = g.coins.filter((c) => c.stage === 0 && under(c, 1) && !all.includes(c.symbol)).map((c) => c.symbol);
   const warning = document.getElementById('guard-warning');
-  warning.hidden = below.length === 0;
-  warning.textContent = below.length ? t('{coins}: already below the new stop, so it sells in {confirm} min unless the price recovers.', { coins: below.join(', '), confirm }) : '';
+  warning.hidden = all.length + half.length === 0;
+  warning.textContent = [
+    all.length ? t('{coins}: already below both new stops, so all of it sells in about {confirm} min unless the price recovers.', { coins: all.join(', '), confirm }) : null,
+    half.length ? t('{coins}: already below the new stop, so half of it sells in {confirm} min unless the price recovers.', { coins: half.join(', '), confirm }) : null,
+  ].filter(Boolean).join(' ');
   document.getElementById('guard-error').hidden = true;
   document.getElementById('guard-send').disabled = !valid;
   document.getElementById('guard-dialog').showModal();
@@ -428,6 +440,7 @@ async function sendGuard(event) {
     const answer = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(answer.error ? t(answer.error) : t('The dashboard answered {status}.', { status: response.status }));
     document.getElementById('guard-dialog').close();
+    state.guardEdited = false;
     trackGuard(answer.request);
   } catch (e) {
     if (e instanceof SignedOut) { signedOut(); return; }
@@ -459,6 +472,7 @@ function trackGuard(item) {
       if (!response.ok) return; // not readable yet, or offline for a moment
       const it = await response.json();
       if (it.status === 'new') return;
+        if (it.status === 'accepted' && it.dropFraction !== null) state.guardApplied = { dropFraction: it.dropFraction, at: ms(it.updatedAt) ?? Date.now() };
       stop(`${label}: ${t(it.status)}. ${it.detail ? engineSays(it.detail, it.detailRu) : ''}`.trim(), it.status === 'accepted' ? 'ok' : 'bad');
     } catch (error) {
       if (error instanceof SignedOut) { clearInterval(timer); signedOut(); }
@@ -512,7 +526,7 @@ function pressMode(mode) {
   if (state.tab === 'stocks') setTab(state.cryptoTab); // loads the crypto view, which wasn't refreshed while Stocks showed
 }
 
-/** Shows one tab's panel. The tab is kept in the address (#coins, #stocks-trades), so a reload or a bookmark opens the same one. */
+/** Shows one tab's panel. The tab is kept in the address (#journal, #stocks-trades), so a reload or a bookmark opens the same one. */
 function setTab(tab, { focus = false } = {}) {
   // A Stocks tab (stocks.js) opens the Stocks panel; an unknown one, or Stocks' while stocks.js failed, the Overview.
   const stocksTab = typeof STOCKS_TABS !== 'undefined' && STOCKS_TABS.includes(tab) ? tab : null;
@@ -639,6 +653,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
   setupTabs();
   document.getElementById('guard-form').addEventListener('submit', (event) => { event.preventDefault(); openGuard(); });
+  document.getElementById('guard-drop').addEventListener('input', () => { state.guardEdited = true; }); // a refresh keeps what the owner typed
   document.getElementById('guard-dialog-form').addEventListener('submit', sendGuard);
   document.getElementById('guard-cancel').addEventListener('click', () => document.getElementById('guard-dialog').close());
   await loadViewer();

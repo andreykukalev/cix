@@ -212,6 +212,9 @@ public sealed partial class GuardService : IQuoteListener
     /// </summary>
     public decimal DropFraction => _store.Current.Guard?.DropFraction is { } set && GuardOptions.IsValidDrop(set) ? set : _options.DropFraction;
 
+    /// <summary>When the dashboard request behind the fall now in force was made; null when none set it.</summary>
+    public DateTimeOffset? DropRequestedAt => _store.Current.Guard?.RequestedAt;
+
     /// <summary>The guarded coins held now, with their peaks and stops.</summary>
     public IReadOnlyList<GuardCoinView> Coins
     {
@@ -661,14 +664,26 @@ public sealed partial class GuardService : IQuoteListener
     /// <exception cref="ArgumentOutOfRangeException">The fall is outside <see cref="GuardOptions.MinDropFraction"/> to
     /// <see cref="GuardOptions.MaxDropFraction"/>.</exception>
     /// <exception cref="IOException">The engine state couldn't be saved; nothing changed.</exception>
-    public async Task<decimal> SetDropAsync(decimal fraction, string by)
+    public async Task<decimal> SetDropAsync(decimal fraction, string by, DateTimeOffset? requestedAt = null)
     {
         if (!GuardOptions.IsValidDrop(fraction))
             throw new ArgumentOutOfRangeException(nameof(fraction), fraction, "The fall must be between 2% and 20%.");
         var before = DropFraction;
         var now = _time.GetUtcNow();
         lock (_saveGate)
-            _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { DropFraction = fraction, SetBy = by, SetAt = now } });
+            _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { DropFraction = fraction, SetBy = by, SetAt = now, RequestedAt = requestedAt } });
+
+        // New stops: the time below the old ones doesn't count toward them, so each confirmation starts again from the next
+        // quote, and no stop stays armed at its old level meanwhile.
+        lock (_gate)
+        {
+            foreach (var (symbol, t) in _coins)
+            {
+                t.FirstBelowSince = t.SecondBelowSince = null;
+                _trigger?.Set(symbol, null);
+            }
+        }
+
         var data = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["event"] = "drop-set",
@@ -676,12 +691,15 @@ public sealed partial class GuardService : IQuoteListener
             ["dropBefore"] = Inv($"{before}"),
             ["setBy"] = by,
         };
-        await RecordAsync(Inv($"the fall that sells set to {fraction:P1} (was {before:P1}) by {by}; the rest sells at {fraction * GuardOptions.SecondStopFactor:P1}"), data)
+        await RecordAsync(Inv($"the fall that sells set to {Percent(fraction)} (was {Percent(before)}) by {by}; the rest sells at {Percent(fraction * GuardOptions.SecondStopFactor)}"), data)
             .ConfigureAwait(false);
         return before;
     }
 
     private static string Inv(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>A fraction as a percentage for people: 0.075 is "7.5%".</summary>
+    internal static string Percent(decimal fraction) => Inv($"{fraction * 100:0.##}%");
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Guard: {Summary}")]
     private static partial void LogEvent(ILogger logger, string summary);

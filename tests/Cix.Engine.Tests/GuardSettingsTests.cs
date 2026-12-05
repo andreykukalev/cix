@@ -56,6 +56,8 @@ public sealed class GuardSettingsTests
         Assert.Equal(0.05m, s.Guard.DropFraction);
         Assert.Equal((0.05m, "owner"), (s.Rig.Store.Current.Guard!.DropFraction, s.Rig.Store.Current.Guard.SetBy));
         Assert.Equal("accepted", s.Status("guard-req-0001"));
+        Assert.Equal("Set: half sells at a fall of 5% from the peak, the rest at 7.5% (was 10%).", // the dashboard's Russian reads this format
+            s.Requests.Find("guard-req-0001")!.Document["events"]!.AsArray().Last()!["detail"]!.GetValue<string>());
         var entry = Assert.Single(s.Rig.Journal.Entries, e => e.Kind == GuardService.JournalKind);
         Assert.Equal(("drop-set", "0.05", "0.10"), (entry.Data!["event"], entry.Data["dropFraction"], entry.Data["dropBefore"]));
     }
@@ -90,6 +92,23 @@ public sealed class GuardSettingsTests
 
         Assert.Equal(0.08m, s.Guard.DropFraction);
         Assert.Equal(("superseded", "accepted"), (s.Status("guard-req-0001"), s.Status("guard-req-0002")));
+    }
+
+    [Fact]
+    public async Task AfterARestart_AnOlderSettingStillWaiting_IsNotApplied()
+    {
+        var s = new Setup();
+        s.Request("guard-req-0002", "0.08", minute: 1);
+        s.Rig.Time.Advance(TimeSpan.FromMinutes(2));
+        await s.PollAsync();
+        s.Request("guard-req-0001", "0.05", minute: 0); // older, its "superseded" never written
+
+        var restarted = new GuardSettingsService(s.Requests, s.Guard, new TradingContext(TradingMode.Paper), s.Rig.Time,
+            NullLogger<GuardSettingsService>.Instance);
+        await restarted.PollOnceAsync(CancellationToken.None);
+
+        Assert.Equal(0.08m, s.Guard.DropFraction);
+        Assert.Equal("superseded", s.Status("guard-req-0001"));
     }
 
     [Fact]

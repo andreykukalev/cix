@@ -30,8 +30,11 @@ public sealed record GuardCoin(
 /// <param name="SetBy">Who set <paramref name="DropFraction"/>.</param>
 /// <param name="SetAt">When <paramref name="DropFraction"/> was set.</param>
 /// <param name="Coins">The guarded coins the account holds now, by symbol (<c>BTC-EUR</c>).</param>
+/// <param name="RequestedAt">When the owner's request that set <paramref name="DropFraction"/> was made on the dashboard, so an
+/// older request still waiting is never applied after it, even after a restart.</param>
 public sealed record GuardState(
     decimal? DropFraction = null,
     string? SetBy = null,
     DateTimeOffset? SetAt = null,
-    IReadOnlyDictionary<string, GuardCoin>? Coins = null);
+    IReadOnlyDictionary<string, GuardCoin>? Coins = null,
+    DateTimeOffset? RequestedAt = null);

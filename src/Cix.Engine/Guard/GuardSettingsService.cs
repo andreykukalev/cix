@@ -57,6 +57,9 @@ public sealed partial class GuardSettingsService(
     {
         if (lease is { IsHeld: false } || requests.State != "ok")
             return 0; // only the engine that trades acts; without the container there is nothing to read
+        // After a restart, a request older than the one already applied (whose document couldn't be updated) stays superseded.
+        if (guard.DropRequestedAt is { } applied && (_lastActedAt is null || applied > _lastActedAt))
+            _lastActedAt = applied;
         var now = time.GetUtcNow();
         var today = DateOnly.FromDateTime(now.UtcDateTime);
         IReadOnlyList<StoredRequest> found;
@@ -126,11 +129,11 @@ public sealed partial class GuardSettingsService(
         var drop = request.Drop!.Value;
         try
         {
-            var before = await guard.SetDropAsync(drop, Owner).ConfigureAwait(false);
+            var before = await guard.SetDropAsync(drop, Owner, request.CreatedAt).ConfigureAwait(false);
             _actsToday++;
             LogActed(logger, drop, ManualRequestDocument.SafeIdOrInvalid(id));
             return Remember(id, request, ("accepted", string.Create(CultureInfo.InvariantCulture,
-                $"Set: half sells at a fall of {drop:P1} from the peak, the rest at {drop * GuardOptions.SecondStopFactor:P1} (was {before:P1}).")));
+                $"Set: half sells at a fall of {GuardService.Percent(drop)} from the peak, the rest at {GuardService.Percent(drop * GuardOptions.SecondStopFactor)} (was {GuardService.Percent(before)}).")));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {

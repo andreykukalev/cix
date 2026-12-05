@@ -473,6 +473,23 @@ public sealed class GuardTests
     }
 
     [Fact]
+    public async Task ANewFall_MovesTheStops_AndStartsTheConfirmationAgain()
+    {
+        var g = new GuardRig(drop: 0.05m, confirm: TimeSpan.FromMinutes(3));
+        await g.RefreshAsync(); // peak 60,000: half at 57,000 (5%)
+        g.Hold(56_000m, TimeSpan.FromMinutes(2)); // two minutes below it
+
+        await g.Guard.SetDropAsync(0.06m, "owner"); // half at 56,400: the mid is below that too
+
+        Assert.Equal((56_400m, 54_600m), (g.Coin.FirstStop, g.Coin.SecondStop));
+        g.Hold(56_000m, TimeSpan.FromMinutes(2));
+        Assert.Null(g.Trigger.StopFor(Btc)); // the time below the old stop doesn't count
+        Assert.Equal(0, await g.RefreshAsync());
+        g.Hold(56_000m, TimeSpan.FromMinutes(1));
+        Assert.Equal(56_400m, g.Trigger.StopFor(Btc)); // three minutes below the new one: armed
+    }
+
+    [Fact]
     public async Task WithoutAQuota_TheExitSellsNothing()
     {
         var rig = new Rig(btc: 0.002m, protectiveOnly: true);

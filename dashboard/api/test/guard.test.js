@@ -73,3 +73,12 @@ test('the Watchdog view takes the status guard part and the guard sales from the
   assert.equal(guardView({}, entries), null);
   assert.equal(guardView(null, entries), null);
 });
+
+test('the engine\'s Watchdog setting outcomes have their Russian', () => {
+  const { engineTextRu } = require('../src/engineText');
+  assert.equal(engineTextRu('Set: half sells at a fall of 7.5% from the peak, the rest at 11.25% (was 10%).'),
+    'Задано: половина продаётся при падении на 7.5% от пика, остальное при 11.25% (было 10%).');
+  assert.equal(engineTextRu('A newer Watchdog setting replaced this one.'), 'Его заменила более новая настройка Watchdog.');
+  assert.equal(engineTextRu('The request was more than 5 minutes old when the engine saw it; save the setting again.'),
+    'Когда движок увидел запрос, ему было больше 5 минут; сохраните настройку ещё раз.');
+});

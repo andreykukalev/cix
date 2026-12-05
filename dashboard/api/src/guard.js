@@ -12,7 +12,11 @@ const REQUEST_TYPE = 'guard-settings';
 const MIN_PERCENT = 2;
 const MAX_PERCENT = 20;
 
-/** A number the engine wrote (as a string, CLAUDE.md rule 7), or null. */
+/**
+ * A number the engine wrote (as a string, CLAUDE.md rule 7), or null. Unlike the amounts summarize.js passes through as
+ * strings, the Watchdog view's are numbers: the page works with them (the distance to a stop, a new fall's stops), and BTC and
+ * ETH sizes and prices are well within a double's exact digits.
+ */
 function num(value) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
@@ -114,4 +118,4 @@ function guardView(status, entries) {
   };
 }
 
-module.exports = { guardRequestDocument, guardRequestItem, guardView, guardEvents, REQUEST_TYPE, MIN_PERCENT, MAX_PERCENT };
+module.exports = { guardRequestDocument, guardRequestItem, guardView, REQUEST_TYPE };
