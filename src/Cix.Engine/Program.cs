@@ -46,6 +46,10 @@ var tradable = new TradableSymbols(limits);
 // and its risk gate refuses every buy, whoever sends it.
 var guard = builder.Configuration.GetSection(GuardOptions.SectionName).Get<GuardOptions>() ?? new GuardOptions();
 guard.Validate();
+// The trading engine's stops still apply to whole balances (PositionPlans' journal fallback, ADR-0033): with real money,
+// only the guard may run.
+if (mode == TradingMode.Live && !guard.Enabled)
+    throw new InvalidOperationException("Real-money mode runs only as the guard (Guard:Enabled, ADR-0033).");
 if (guard.Enabled && guard.GuardedSymbols.FirstOrDefault(s => !limits.Permits(s)) is { } unguardable)
     throw new InvalidOperationException($"Guard:Symbols has {unguardable}, which the limits file doesn't permit: the guard couldn't sell it.");
 

@@ -65,6 +65,7 @@ public sealed class GuardOptions
 /// <param name="Stop">The stop that sells next: <paramref name="FirstStop"/> at stage 0, <paramref name="SecondStop"/> at 1.</param>
 /// <param name="BelowSince">Since when the mid has been at or below <paramref name="Stop"/>, while it waits for confirmation.</param>
 /// <param name="Armed">Whether the stop is confirmed and handed to the protection, which sells on a fresh book.</param>
+/// <param name="Mid">The last fresh mid the guard saw, if any.</param>
 public sealed record GuardCoinView(
     string Symbol,
     decimal Held,
@@ -76,21 +77,25 @@ public sealed record GuardCoinView(
     decimal FirstStop,
     decimal SecondStop,
     DateTimeOffset? BelowSince,
-    bool Armed);
+    bool Armed,
+    decimal? Mid = null);
 
 /// <summary>
 /// The guard's stops (ADR-0033). For each guarded coin the account holds, the peak is the highest confirmed mid since the
 /// guard armed it; half is sold once the mid has stayed <see cref="DropFraction"/> or more below the peak for
 /// <see cref="GuardOptions.ConfirmFor"/>, and the rest once it has stayed <see cref="GuardOptions.SecondStopFactor"/> times as
-/// far below. A coin is armed at the price of the moment the guard first sees it held, and again whenever its balance grows
-/// (the owner bought more), so a fresh buy is never sold for a fall that happened before it.
+/// far below. A coin is armed at the confirmed price of the moment the guard first sees it held, and again whenever its
+/// balance grows (the owner bought more), so a fresh buy is never sold for a fall that happened before it.
 /// </summary>
 /// <remarks>
-/// The guard arms a coin's stop on the <see cref="ProtectionTrigger"/> only once it is confirmed, and drops it as soon as the
-/// mid is back above, so the <see cref="ProtectionService"/> sells exactly as it sells a stop-loss: on a fresh book (its mid at
-/// or below the stop), with immediate-or-cancel limits, through the risk gate, through a pause; at most
-/// <see cref="MaxSell"/>. Coins live in memory and are saved with the engine state at each refresh where they changed, so a
-/// restart keeps the peaks and stages (the confirmation starts again).
+/// The guard owns the stops on the <see cref="ProtectionTrigger"/>: it arms a coin's stop there once confirmed and drops it
+/// as soon as the mid is back above, so the <see cref="ProtectionService"/> sells exactly as it sells a stop-loss: on a
+/// fresh book (its mid at or below the stop), with immediate-or-cancel limits, through the risk gate, through a pause; at
+/// most <see cref="MaxSell"/>. A confirmed price is the lower of two consecutive fresh mids, so a single spike neither arms a
+/// coin too high nor raises its peak. Balance reads that would loosen or end the protection (a lower, empty or higher
+/// balance) are believed only when two in a row agree, and none applies while an exit runs on the coin. Coins live in
+/// memory and are saved with the engine state at each change of stage and each refresh where they changed, so a restart
+/// keeps the peaks and stages (the confirmation starts again).
 /// </remarks>
 public sealed partial class GuardService : IQuoteListener
 {
@@ -104,19 +109,19 @@ public sealed partial class GuardService : IQuoteListener
     public const decimal GrowthFraction = 0.001m;
 
     /// <summary>
-    /// How long after the guard's own sale a balance no lower than before it is taken for a read from before the sale, not a
-    /// buy: the exchange may report the old balance for a moment.
+    /// How long after the guard's own sale a balance no higher than before it is taken for a read from before the sale, not
+    /// a buy: the exchange may report the old balance for a moment.
     /// </summary>
     public static readonly TimeSpan AfterSaleGrace = TimeSpan.FromMinutes(1);
 
-    /// <summary>Reads in a row a balance must stay lower (or empty) before the guard believes it: one bad read changes nothing.</summary>
-    public const int LowReadsToBelieve = 2;
+    /// <summary>Reads in a row that must agree before the guard believes a lower, empty or grown balance.</summary>
+    public const int ReadsToBelieve = 2;
 
     private readonly GuardOptions _options;
     private readonly IEngineStateStore _store;
     private readonly MarketState _market;
     private readonly Func<CancellationToken, Task<IReadOnlyList<Balance>>> _balances;
-    private readonly Func<CancellationToken, Task<int>>? _cancelOwnOrders;
+    private readonly Func<CancellationToken, Task<int?>>? _cancelOwnOrders;
     private readonly ProtectionTrigger? _trigger;
     private readonly IJournal? _journal;
     private readonly TimeProvider _time;
@@ -124,25 +129,36 @@ public sealed partial class GuardService : IQuoteListener
     private readonly TimeSpan _maxQuoteAge;
     private readonly HashSet<string> _symbols;
     private readonly Lock _gate = new();
+    private readonly Lock _saveGate = new();
     private readonly Dictionary<string, Tracked> _coins = new(StringComparer.Ordinal);
+
+    /// <summary>The last two fresh mids of each guarded pair, armed or not, for the price a coin is armed at.</summary>
+    private readonly Dictionary<string, (Mid? Previous, Mid Last)> _recent = new(StringComparer.Ordinal);
+
+    private IReadOnlyList<string> _waiting = [];
     private bool _leftoversCancelled;
+
+    private readonly record struct Mid(decimal Value, DateTimeOffset AsOf);
 
     /// <summary>A coin in memory: what is saved, and what only matters while the engine runs.</summary>
     private sealed class Tracked(GuardCoin coin)
     {
         public GuardCoin Coin = coin;
 
-        /// <summary>The last fresh mid seen since the coin was armed, for the next peak.</summary>
-        public (decimal Mid, DateTimeOffset AsOf)? Last;
+        /// <summary>The last fresh mid seen since the coin was armed.</summary>
+        public Mid? Last;
 
         /// <summary>Since when the mid has stayed at or below the first and second stops.</summary>
         public DateTimeOffset? FirstBelowSince, SecondBelowSince;
 
-        /// <summary>Balance reads in a row lower than <see cref="GuardCoin.Held"/>.</summary>
-        public int LowReads;
+        /// <summary>Balance reads in a row that were lower than <see cref="GuardCoin.Held"/>, empty, or grown.</summary>
+        public int LowReads, EmptyReads, GrowReads;
 
-        /// <summary>The balance grew but there was no fresh price to re-arm it at: no stop until there is.</summary>
+        /// <summary>The balance grew but there was no confirmed price to re-arm it at: no stop until there is.</summary>
         public bool Unpriced;
+
+        /// <summary>An exit is selling this coin: balance reads change nothing until it ends.</summary>
+        public bool Exiting;
 
         /// <summary>The guard's last sale, so a balance read from before it isn't taken for a buy.</summary>
         public decimal LastSold;
@@ -160,7 +176,7 @@ public sealed partial class GuardService : IQuoteListener
         IJournal? journal = null,
         TimeSpan? maxQuoteAge = null,
         ProtectionTrigger? trigger = null,
-        Func<CancellationToken, Task<int>>? cancelOwnOrders = null)
+        Func<CancellationToken, Task<int?>>? cancelOwnOrders = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
@@ -177,7 +193,7 @@ public sealed partial class GuardService : IQuoteListener
         _symbols = options.GuardedSymbols.ToHashSet(StringComparer.Ordinal);
         foreach (var (symbol, coin) in store.Current.Guard?.Coins ?? new Dictionary<string, GuardCoin>())
         {
-            if (_symbols.Contains(symbol) && coin.Held > 0 && coin.Peak > 0)
+            if (_symbols.Contains(symbol) && coin.Held >= 0 && coin.Peak > 0)
                 _coins[symbol] = new Tracked(coin with { Stage = Math.Clamp(coin.Stage, 0, 1), StageBase = coin.StageBase > 0 ? coin.StageBase : coin.Held });
         }
     }
@@ -207,18 +223,26 @@ public sealed partial class GuardService : IQuoteListener
                 {
                     var (stop, since) = NextStop(c.Value, drop);
                     return new GuardCoinView(c.Key, c.Value.Coin.Held, c.Value.Coin.Peak, c.Value.Coin.PeakAt, c.Value.Coin.ArmedAt, c.Value.Coin.Stage, stop,
-                        FirstStop(c.Value.Coin.Peak, drop), SecondStop(c.Value.Coin.Peak, drop), since, ArmedStop(c.Value, drop, now) is not null);
+                        FirstStop(c.Value.Coin.Peak, drop), SecondStop(c.Value.Coin.Peak, drop), since, ArmedStop(c.Value, drop, now) is not null,
+                        c.Value.Last?.Value);
                 }).ToList();
             }
         }
     }
 
+    /// <summary>
+    /// Guarded pairs the account holds that the guard can't arm or re-arm for want of a confirmed price (no fresh quotes:
+    /// the pair isn't watched, or the market data is down). Until they are priced, they have no stop.
+    /// </summary>
+    public IReadOnlyList<string> Waiting => Volatile.Read(ref _waiting);
+
     /// <summary>When the balances were last read and the stops worked out.</summary>
     public DateTimeOffset? RefreshedAt { get; private set; }
 
     /// <summary>
-    /// On each fresh, valid quote of an armed coin: raises the peak on two consecutive mids above it, follows how long the mid
-    /// has stayed below each stop, and arms or drops the coin's stop on the trigger. Never sells: the protection does.
+    /// On each fresh, valid quote of a guarded pair: keeps its last two mids, and for an armed coin raises the peak on two
+    /// consecutive mids above it, follows how long the mid has stayed below each stop, and arms or drops the coin's stop on
+    /// the trigger. Never sells: the protection does.
     /// </summary>
     public void OnQuote(MarketQuote quote)
     {
@@ -233,54 +257,82 @@ public sealed partial class GuardService : IQuoteListener
             return;
 
         var drop = DropFraction;
+        var mid = new Mid(quote.Mid, quote.AsOf);
         lock (_gate)
         {
+            if (!_recent.TryGetValue(symbol, out var recent))
+                _recent[symbol] = (null, mid);
+            else if (mid.AsOf > recent.Last.AsOf)
+                _recent[symbol] = (recent.Last, mid);
+
             if (!_coins.TryGetValue(symbol, out var t) || quote.AsOf < t.Coin.ArmedAt)
                 return;
             if (t.Last is { } last && quote.AsOf <= last.AsOf)
                 return; // an older or repeated quote: the newer one already counted
 
-            var mid = quote.Mid;
-            if (t.Last is { } previous && quote.AsOf - previous.AsOf <= _maxQuoteAge)
+            var previous = t.Last;
+            var contiguous = previous is { } p && quote.AsOf - p.AsOf <= _maxQuoteAge;
+            if (contiguous)
             {
                 // Two fresh mids in a row above the peak: one spike alone never raises it.
-                var confirmed = Math.Min(previous.Mid, mid);
+                var confirmed = Math.Min(previous!.Value.Value, mid.Value);
                 if (confirmed > t.Coin.Peak)
                 {
                     t.Coin = t.Coin with { Peak = confirmed, PeakAt = quote.AsOf };
-                    if (t.Coin.Stage != 0 || t.Coin.SoldInStage != 0)
+                    if (!t.Exiting && (t.Coin.Stage != 0 || t.Coin.SoldInStage != 0))
                         t.Coin = t.Coin with { Stage = 0, StageBase = t.Coin.Held, SoldInStage = 0m }; // a new high: half first again
                 }
             }
 
-            t.Last = (mid, quote.AsOf);
-            t.FirstBelowSince = mid <= FirstStop(t.Coin.Peak, drop) ? t.FirstBelowSince ?? quote.AsOf : null;
-            t.SecondBelowSince = mid <= SecondStop(t.Coin.Peak, drop) ? t.SecondBelowSince ?? quote.AsOf : null;
+            t.Last = mid;
+            t.FirstBelowSince = Follow(t.FirstBelowSince, mid, contiguous ? previous : null, FirstStop(t.Coin.Peak, drop));
+            t.SecondBelowSince = Follow(t.SecondBelowSince, mid, contiguous ? previous : null, SecondStop(t.Coin.Peak, drop));
             _trigger?.Set(symbol, ArmedStop(t, drop, now));
         }
     }
 
     /// <summary>
-    /// The most the exit now starting on <paramref name="symbol"/> may sell: what is left of the first half at stage 0, and
-    /// what the guard counted held at stage 1, so coins the owner buys during an exit aren't sold with it. Null when the
-    /// guard doesn't hold the coin.
+    /// Since when the mid has stayed at or below <paramref name="stop"/>: kept through one quote above it (a choppy book
+    /// doesn't put off a sale), ended by two in a row above it, and started again after a gap in the quotes.
     /// </summary>
-    public decimal? MaxSell(string symbol)
+    private static DateTimeOffset? Follow(DateTimeOffset? since, Mid mid, Mid? previous, decimal stop)
+    {
+        if (previous is null)
+            return mid.Value <= stop ? mid.AsOf : null; // the first quote, or the first after a gap
+        if (mid.Value <= stop)
+            return since ?? mid.AsOf;
+        return previous.Value.Value > stop ? null : since;
+    }
+
+    /// <summary>
+    /// The most the exit now selling <paramref name="symbol"/> may sell, given <paramref name="heldNow"/> (all of the coin
+    /// the exchange shows held): what is left of the first half at stage 0, and what the guard counted held at stage 1, so
+    /// coins the owner buys during an exit aren't sold with it; never more than what either the guard or the exchange
+    /// counts. Null when the guard doesn't hold the coin: the exit then sells nothing. From here until
+    /// <see cref="OnExitEnded"/>, balance reads change nothing for the coin: the exit's own sales come off it when it ends.
+    /// </summary>
+    public decimal? MaxSell(string symbol, decimal heldNow)
     {
         lock (_gate)
         {
             if (!_coins.TryGetValue(MarketDataPoller.NormaliseSymbol(symbol), out var t))
                 return null;
-            var c = t.Coin;
-            return c.Stage == 0
-                ? Math.Max(0m, Math.Min(c.StageBase, c.Held + c.SoldInStage) / 2 - c.SoldInStage)
-                : c.Held;
+            t.Exiting = true;
+            return Quota(t.Coin, Math.Max(0m, heldNow));
         }
     }
 
+    /// <summary>What the next exit may sell: the rest of the first half at stage 0, all of it at stage 1.</summary>
+    private static decimal Quota(GuardCoin c, decimal heldNow)
+    {
+        var held = Math.Min(c.Held, heldNow);
+        return c.Stage == 0 ? Math.Max(0m, Math.Min(c.StageBase, held + c.SoldInStage) / 2 - c.SoldInStage) : held;
+    }
+
     /// <summary>
-    /// A protective exit ended: what it sold comes off the holding, and once a stage's exit is done the next stage applies
-    /// (the second stop for the rest). An exit the book didn't confirm, or that recovered, leaves the stage as it is.
+    /// A protective exit ended: what it sold comes off the holding, and once a stage's exit is done (its share sold, or
+    /// nothing left) the next stage applies: the second stop for the rest. An exit the book didn't confirm, that recovered or
+    /// that stopped leaves the stage as it is. A change of stage is saved at once.
     /// </summary>
     public void OnExitEnded(string symbol, ExitOutcome outcome, decimal sold)
     {
@@ -288,35 +340,44 @@ public sealed partial class GuardService : IQuoteListener
         var now = _time.GetUtcNow();
         var drop = DropFraction;
         string? summary = null;
+        Dictionary<string, GuardCoin>? save = null;
         lock (_gate)
         {
             if (!_coins.TryGetValue(symbol, out var t))
                 return;
+            t.Exiting = false;
+            t.LowReads = t.EmptyReads = t.GrowReads = 0; // reads taken during the exit are from before its sales
             if (sold > 0)
             {
                 t.Coin = t.Coin with { Held = Math.Max(0m, t.Coin.Held - sold), SoldInStage = t.Coin.SoldInStage + sold };
-                t.LastSold = sold;
+                // Every sale within the grace counts: a read from before two quick sales isn't a buy either.
+                t.LastSold = (t.LastSoldAt is { } before && now - before <= AfterSaleGrace ? t.LastSold : 0m) + sold;
                 t.LastSoldAt = now;
-                t.LowReads = 0;
             }
 
-            if (outcome == ExitOutcome.Exited && t.Coin.Stage == 0)
+            // The first half is done once its exit is (its share sold, or nothing left), or nothing of the share is left.
+            if (t.Coin.Stage == 0 && (outcome == ExitOutcome.Exited || (sold > 0 && Quota(t.Coin, t.Coin.Held) <= 0)))
             {
                 t.Coin = t.Coin with { Stage = 1, SoldInStage = 0m };
-                summary = Inv($"{symbol}: first half sold ({sold}); the rest sells at {SecondStop(t.Coin.Peak, drop)}");
+                summary = Inv($"{symbol}: the first stop's exit is done (sold {sold}); the rest sells at {SecondStop(t.Coin.Peak, drop)}");
             }
 
             _trigger?.Set(symbol, ArmedStop(t, drop, now));
+            if (sold > 0 || summary is not null)
+                save = Snapshot();
         }
 
+        if (save is not null)
+            Save(save);
         if (summary is not null)
             LogEvent(_logger, summary);
     }
 
     /// <summary>
-    /// Reads the balances, arms, re-arms or disarms each guarded coin, saves them, and returns the confirmed stops by symbol
-    /// (a stop still waiting for its confirmation isn't one). Null when the balances can't be read, so the protection keeps
-    /// the stops it has. At the first refresh, cancels the orders the engine placed before it was the guard.
+    /// Reads the balances, arms, re-arms or disarms each guarded coin, sets its stop on the trigger, saves the coins, and
+    /// returns the confirmed stops by symbol (a stop still waiting for its confirmation isn't one). Null when the balances
+    /// can't be read: the stops stay as they are. At the first refresh, cancels the orders the engine placed before it was
+    /// the guard.
     /// </summary>
     public async Task<IReadOnlyDictionary<string, decimal>?> StopsAsync(CancellationToken cancellationToken)
     {
@@ -336,6 +397,7 @@ public sealed partial class GuardService : IQuoteListener
         var now = _time.GetUtcNow();
         var drop = DropFraction;
         var stops = new Dictionary<string, decimal>(StringComparer.Ordinal);
+        var waiting = new List<string>();
         var events = new List<(string Summary, Dictionary<string, string> Data)>();
         Dictionary<string, GuardCoin> coins;
         lock (_gate)
@@ -344,55 +406,79 @@ public sealed partial class GuardService : IQuoteListener
             {
                 var currency = symbol.Split('-')[0];
                 var held = balances.Where(b => string.Equals(b.Currency, currency, StringComparison.OrdinalIgnoreCase)).Sum(b => b.Total);
-                var quote = _market.Quote(symbol) is { IsValid: true } q && now - q.AsOf <= _maxQuoteAge && q.AsOf <= now ? q : null;
+                var price = _market.Quote(symbol) is { IsValid: true } q && now - q.AsOf <= _maxQuoteAge && q.AsOf <= now ? q.Mid : (decimal?)null;
+                var confirmed = ConfirmedMid(symbol, now);
                 _coins.TryGetValue(symbol, out var t);
 
-                // Nothing held, or dust: not a position to guard. Believed only when reads in a row say so; without a price,
-                // dust can't be told from a holding, so a coin armed stays armed.
-                var dust = held <= 0 || (quote is not null && held * quote.Mid < DustQuote);
-                if (dust)
+                if (t is { Exiting: true })
                 {
-                    if (t is not null && ++t.LowReads >= LowReadsToBelieve)
+                    Keep(symbol, t); // the exit owns the balance until it ends
+                    continue;
+                }
+
+                // Nothing held, or dust: not a position to guard. Without a price, dust can't be told from a holding.
+                if (held <= 0 || (price is { } value && held * value < DustQuote))
+                {
+                    if (t is null)
+                    {
+                        _trigger?.Set(symbol, null);
+                    }
+                    else if (++t.EmptyReads >= ReadsToBelieve)
                     {
                         _coins.Remove(symbol);
                         _trigger?.Set(symbol, null);
                         events.Add((Inv($"{symbol}: no longer held, the guard is off for it"), Data(symbol, "disarmed", held, t.Coin.Peak, null, drop)));
                     }
-                    else if (t is not null && ArmedStop(t, drop, now) is { } kept)
-                        stops[symbol] = kept;
+                    else
+                    {
+                        t.LowReads = t.GrowReads = 0;
+                        Keep(symbol, t);
+                    }
+
                     continue;
                 }
 
-                var grew = t is not null && held > t.Coin.Held * (1 + GrowthFraction);
-                if (grew && t!.LastSoldAt is { } soldAt && now - soldAt <= AfterSaleGrace && held <= (t.Coin.Held + t.LastSold) * (1 + GrowthFraction))
-                    grew = false; // a balance from before the guard's own sale, not a buy
-
-                if (t is null || grew)
+                if (t is null)
                 {
-                    if (quote is null)
-                    {
-                        if (t is not null)
-                        {
-                            t.Unpriced = true; // a buy without a price to arm it at: no stop until there is one
-                            _trigger?.Set(symbol, null);
-                        }
+                    if (confirmed is { } at)
+                        Arm(symbol, held, at, null);
+                    else
+                        waiting.Add(symbol);
+                    continue;
+                }
 
+                t.EmptyReads = 0;
+                var grew = held > t.Coin.Held * (1 + GrowthFraction)
+                    && !(t.LastSoldAt is { } soldAt && now - soldAt <= AfterSaleGrace && held <= (t.Coin.Held + t.LastSold) * (1 + GrowthFraction));
+                if (grew)
+                {
+                    t.LowReads = 0;
+                    if (++t.GrowReads < ReadsToBelieve)
+                    {
+                        Keep(symbol, t); // one read could be wrong; the exit's share keeps a real buy out of a sale meanwhile
                         continue;
                     }
 
-                    var armed = new Tracked(new GuardCoin(held, quote.Mid, now, now, 0, held, 0m));
-                    events.Add((Inv($"{symbol}: {(t is null ? "armed" : "re-armed after a buy")} at {quote.Mid}, half sells at {FirstStop(quote.Mid, drop)} and the rest at {SecondStop(quote.Mid, drop)}"),
-                        Data(symbol, t is null ? "armed" : "re-armed", held, quote.Mid, t?.Coin.Held ?? 0m, drop)));
-                    _coins[symbol] = armed;
-                    _trigger?.Set(symbol, null);
-                    continue; // armed at the price of the moment: nothing to sell yet
+                    if (confirmed is { } at)
+                    {
+                        Arm(symbol, held, at, t);
+                    }
+                    else
+                    {
+                        t.Unpriced = true; // a buy without a price to arm it at: the old stop would sell it at once
+                        waiting.Add(symbol);
+                        _trigger?.Set(symbol, null);
+                    }
+
+                    continue;
                 }
 
+                t.GrowReads = 0;
                 t.Unpriced = false;
                 if (held < t.Coin.Held)
                 {
                     // The owner sold some by hand, or one read was wrong: believed only once reads in a row show it.
-                    if (++t.LowReads >= LowReadsToBelieve)
+                    if (++t.LowReads >= ReadsToBelieve)
                     {
                         t.Coin = t.Coin with { Held = held };
                         t.LowReads = 0;
@@ -405,32 +491,39 @@ public sealed partial class GuardService : IQuoteListener
                         t.Coin = t.Coin with { Held = held }; // rounding, within the growth that counts as a buy
                 }
 
-                if (ArmedStop(t, drop, now) is { } stop)
-                    stops[symbol] = stop;
+                Keep(symbol, t);
             }
 
-            coins = _coins.ToDictionary(c => c.Key, c => c.Value.Coin, StringComparer.Ordinal);
+            coins = Snapshot();
         }
 
         var before = _store.Current.Guard?.Coins;
-        var unchanged = coins.Count == (before?.Count ?? 0) && coins.All(c => before!.TryGetValue(c.Key, out var was) && was == c.Value);
-        if (!unchanged)
-        {
-            try
-            {
-                _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { Coins = coins.Count == 0 ? null : coins } });
-            }
-            catch (IOException ex)
-            {
-                // The coins stay in memory and the stops armed; the next refresh saves them again.
-                LogSaveFailed(_logger, ex.Message);
-            }
-        }
+        if (!(coins.Count == (before?.Count ?? 0) && coins.All(c => before!.TryGetValue(c.Key, out var was) && was == c.Value)))
+            Save(coins);
 
         RefreshedAt = now;
+        Volatile.Write(ref _waiting, waiting);
+        if (waiting.Count > 0)
+            LogWaiting(_logger, string.Join(", ", waiting));
         foreach (var (summary, data) in events)
             await RecordAsync(summary, data).ConfigureAwait(false);
         return stops;
+
+        void Keep(string symbol, Tracked t)
+        {
+            var stop = ArmedStop(t, drop, now);
+            _trigger?.Set(symbol, stop);
+            if (stop is { } s)
+                stops[symbol] = s;
+        }
+
+        void Arm(string symbol, decimal held, decimal at, Tracked? was)
+        {
+            _coins[symbol] = new Tracked(new GuardCoin(held, at, now, now, 0, held, 0m));
+            _trigger?.Set(symbol, null); // armed at the price of the moment: nothing to sell yet
+            events.Add((Inv($"{symbol}: {(was is null ? "armed" : "re-armed after a buy")} at {at}, half sells at {FirstStop(at, drop)} and the rest at {SecondStop(at, drop)}"),
+                Data(symbol, was is null ? "armed" : "re-armed", held, at, was?.Coin.Held, drop)));
+        }
     }
 
     /// <summary>The first stop, <paramref name="drop"/> below <paramref name="peak"/>, rounded down to 8 decimals.</summary>
@@ -442,17 +535,40 @@ public sealed partial class GuardService : IQuoteListener
     /// <summary>The price <paramref name="drop"/> below <paramref name="peak"/>, rounded down to 8 decimals.</summary>
     public static decimal StopFor(decimal peak, decimal drop) => Math.Round(peak * (1 - drop), 8, MidpointRounding.ToZero);
 
+    /// <summary>The lower of the pair's last two mids, when both are fresh and came one after the other; else null.</summary>
+    private decimal? ConfirmedMid(string symbol, DateTimeOffset now) =>
+        _recent.TryGetValue(symbol, out var r) && r.Previous is { } previous
+            && now - r.Last.AsOf <= _maxQuoteAge && r.Last.AsOf <= now && r.Last.AsOf - previous.AsOf <= _maxQuoteAge
+            ? Math.Min(previous.Value, r.Last.Value)
+            : null;
+
     /// <summary>The coin's next stop, and since when the mid has stayed at or below it.</summary>
     private static (decimal Stop, DateTimeOffset? Since) NextStop(Tracked t, decimal drop) =>
         t.Coin.Stage == 0 ? (FirstStop(t.Coin.Peak, drop), t.FirstBelowSince) : (SecondStop(t.Coin.Peak, drop), t.SecondBelowSince);
 
-    /// <summary>The coin's next stop once the mid has stayed at or below it for the confirmation; null before.</summary>
+    /// <summary>The coin's next stop once the mid has stayed at or below it for the confirmation and still is; null before.</summary>
     private decimal? ArmedStop(Tracked t, decimal drop, DateTimeOffset now)
     {
-        if (t.Unpriced)
-            return null;
+        if (t.Unpriced || t.Coin.Held <= 0 || t.Last is not { } last)
+            return null; // nothing to sell, or no price to sell it at
         var (stop, since) = NextStop(t, drop);
-        return since is { } s && now - s >= _options.ConfirmFor ? stop : null;
+        return since is { } s && now - s >= _options.ConfirmFor && last.Value <= stop ? stop : null;
+    }
+
+    private Dictionary<string, GuardCoin> Snapshot() => _coins.ToDictionary(c => c.Key, c => c.Value.Coin, StringComparer.Ordinal);
+
+    /// <summary>Saves the coins with the engine state, best-effort: they stay in memory, and the next refresh saves them again.</summary>
+    private void Save(Dictionary<string, GuardCoin> coins)
+    {
+        try
+        {
+            lock (_saveGate)
+                _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { Coins = coins.Count == 0 ? null : coins } });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            LogSaveFailed(_logger, ex.Message);
+        }
     }
 
     /// <summary>Once, at the first refresh that can: cancels the orders the engine placed before it was the guard.</summary>
@@ -462,7 +578,8 @@ public sealed partial class GuardService : IQuoteListener
             return;
         try
         {
-            var cancelled = await _cancelOwnOrders(cancellationToken).ConfigureAwait(false);
+            if (await _cancelOwnOrders(cancellationToken).ConfigureAwait(false) is not { } cancelled)
+                return; // this engine doesn't hold the lease: tried again at the next refresh
             _leftoversCancelled = true;
             if (cancelled > 0)
             {
@@ -523,6 +640,9 @@ public sealed partial class GuardService : IQuoteListener
     [LoggerMessage(Level = LogLevel.Warning, Message = "Guard: coins not saved ({Detail}); tried again at the next refresh")]
     private static partial void LogSaveFailed(ILogger logger, string detail);
 
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Guard: held but without a fresh price, so not guarded: {Symbols}")]
+    private static partial void LogWaiting(ILogger logger, string symbols);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Guard: the engine's old open orders not cancelled ({Error}); tried again at the next refresh")]
     private static partial void LogLeftoversFailed(ILogger logger, string error);
 
@@ -533,8 +653,8 @@ public sealed partial class GuardService : IQuoteListener
 public static class GuardRegistration
 {
     /// <summary>
-    /// Registers the guard (ADR-0033): <see cref="GuardService"/>, which follows the guarded coins' peaks on every quote, arms
-    /// their stops on the protection's trigger once confirmed, and gives the protection its stops and how much to sell. Needs
+    /// Registers the guard (ADR-0033): <see cref="GuardService"/>, which follows the guarded coins' peaks on every quote, sets
+    /// their stops on the protection's trigger once confirmed, and tells the protection how much each exit may sell. Needs
     /// execution, market data, the engine state and the protection (<see cref="ExecutionRegistration.AddCixProtection"/> with
     /// its guard switch on). Register it before the protection, so it sees each quote before the trigger.
     /// </summary>

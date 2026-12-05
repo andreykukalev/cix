@@ -55,6 +55,7 @@ public sealed record EngineStatus(
 /// </summary>
 /// <param name="DropFraction">As a fraction: 0.1 = 10%. The rest sells at <paramref name="SecondStopFactor"/> times it.</param>
 /// <param name="ConfirmForSeconds">How long the mid must stay at or below a stop before it sells.</param>
+/// <param name="Waiting">Guarded pairs held but without a fresh price, so not guarded until they have one.</param>
 /// <param name="SetBy">Who set it; null while the configured default applies.</param>
 /// <param name="Symbols">The guarded pairs, held or not.</param>
 /// <param name="RefreshedAt">When the stops were last worked out from the balances.</param>
@@ -66,7 +67,8 @@ public sealed record GuardStatus(
     DateTimeOffset? RefreshedAt,
     IReadOnlyList<Cix.Engine.Guard.GuardCoinView> Coins,
     decimal SecondStopFactor = Cix.Engine.Guard.GuardOptions.SecondStopFactor,
-    int ConfirmForSeconds = 0);
+    int ConfirmForSeconds = 0,
+    IReadOnlyList<string>? Waiting = null);
 
 /// <summary>
 /// The engine's stop-loss exits (<see cref="ProtectionService"/>), which run whatever the strategy, the agents or a halt do.
@@ -310,7 +312,7 @@ public sealed partial class EngineStatusService(
             return null;
         var saved = execution.GuardState;
         return new GuardStatus(guard.DropFraction, saved?.SetBy, saved?.SetAt, guard.Symbols, guard.RefreshedAt, guard.Coins,
-            ConfirmForSeconds: (int)guard.ConfirmFor.TotalSeconds);
+            ConfirmForSeconds: (int)guard.ConfirmFor.TotalSeconds, Waiting: guard.Waiting);
     }
 
     private FiltersStatus? Filters()

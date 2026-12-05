@@ -215,7 +215,7 @@ public sealed partial class ProtectionService : BackgroundService
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly Func<string?> _strategy;
     private readonly Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? _stops;
-    private readonly Func<string, decimal?>? _maxSell;
+    private readonly Func<string, decimal, decimal?>? _maxSell;
     private readonly Action<string, ExitOutcome, decimal>? _exitEnded;
     private readonly ConcurrentDictionary<string, Task<ExitOutcome>> _running = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, BlockedExit> _blocked = new(StringComparer.Ordinal);
@@ -237,7 +237,7 @@ public sealed partial class ProtectionService : BackgroundService
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<string?>? strategy = null,
         Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null,
-        Func<string, decimal?>? maxSell = null,
+        Func<string, decimal, decimal?>? maxSell = null,
         Action<string, ExitOutcome, decimal>? exitEnded = null)
     {
         options.Validate();
@@ -298,7 +298,10 @@ public sealed partial class ProtectionService : BackgroundService
 
         if (stops is not null)
         {
-            _trigger.Arm(stops);
+            // An outside source (the guard) sets its stops on the trigger itself, under its own lock, as they change: a
+            // snapshot armed here could put back a stop it has moved on from since.
+            if (_stops is null)
+                _trigger.Arm(stops);
             ArmedAt = _time.GetUtcNow();
         }
 
@@ -367,31 +370,31 @@ public sealed partial class ProtectionService : BackgroundService
         var cancelledOwn = false;
         decimal soldBase = 0m, soldQuote = 0m;
         DateTimeOffset? firstFillAt = null;
-        // The most this exit may sell (the guard's half, ADR-0033), as the stops' source gave it when the exit started; null
-        // is all of it.
+        // With a source of quotas (the guard, ADR-0033), the most this exit may sell: asked once, at the first balance read,
+        // with what is held then. Its sales are counted both from its fills and from the holding, which may not stay under
+        // what it was less the quota (a fill the engine couldn't read back still lowers the holding). Without a source, all
+        // of it.
         decimal? quota = null;
+        var quotaAsked = false;
+        decimal startHeld = 0m, lastHeld = 0m;
+        var ended = false;
+        LogHit(_logger, symbol, _trigger.PriceOf(hit.Quote), hit.Stop, (hit.DetectedAt - hit.Quote.AsOf).TotalMilliseconds);
+
         try
         {
-            quota = _maxSell?.Invoke(symbol);
-        }
-#pragma warning disable CA1031 // without a quota the exit sells everything, as a plain stop does: never fail a sell over it
-        catch (Exception ex)
-#pragma warning restore CA1031
-        {
-            LogExitCrashed(_logger, symbol, ex.GetType().Name, "quota not read, selling all: " + ex.Message);
-        }
-        LogHit(_logger, symbol, hit.Quote.Bid, hit.Stop, (hit.DetectedAt - hit.Quote.AsOf).TotalMilliseconds);
-
         while (true)
         {
             if (cancellationToken.IsCancellationRequested)
                 return ExitOutcome.Stopped;
             if (!_execution.HoldsLease)
                 return await EndAsync(ExitOutcome.LeaseLost).ConfigureAwait(false);
+            // The stop dropped: with a quota, by the source because the price is back above it, so the share is unsold.
             if (_trigger.StopFor(symbol) is not { } stop)
-                return await EndAsync(soldBase > 0 ? ExitOutcome.Exited : ExitOutcome.NoStop).ConfigureAwait(false);
+                return await EndAsync(soldBase <= 0 ? ExitOutcome.NoStop : _maxSell is null ? ExitOutcome.Exited : ExitOutcome.Recovered).ConfigureAwait(false);
 
             var (problem, detail, filled) = await TryOnceAsync().ConfigureAwait(false);
+            if (problem == "no-quota")
+                return await EndAsync(ExitOutcome.NoStop).ConfigureAwait(false); // the source has nothing for this coin to sell
             if (problem == "done")
             {
                 _trigger.Disarm(symbol); // nothing held: a hit still queued, or the next quote, mustn't start an exit for a sold coin
@@ -479,12 +482,32 @@ public sealed partial class ProtectionService : BackgroundService
 
                 if (!now_.HoldsPosition)
                     return ("done", null, false);
+                lastHeld = now_.HeldBase;
                 var sellable = now_.Sellable;
+                if (_maxSell is not null && !quotaAsked)
+                {
+                    quotaAsked = true;
+                    startHeld = now_.HeldBase;
+                    try
+                    {
+                        quota = _maxSell(symbol, now_.HeldBase);
+                    }
+#pragma warning disable CA1031 // no quota is nothing to sell: never all of the owner's coins
+                    catch (Exception ex)
+#pragma warning restore CA1031
+                    {
+                        LogExitCrashed(_logger, symbol, ex.GetType().Name, "quota not read, selling nothing: " + ex.Message);
+                    }
+
+                    if (quota is null)
+                        return ("no-quota", null, false);
+                }
+
                 if (quota is { } most)
                 {
                     // Sold what it was given, or what is left of it is below the exchange minimum: the exit is done, the rest
                     // stays held.
-                    var left = most - soldBase;
+                    var left = Math.Min(most - soldBase, now_.HeldBase - (startHeld - most));
                     var floorValue = Math.Max(now_.MinimumQuote, 0.00000001m);
                     if (left <= 0 || left * quote.Mid < floorValue)
                         return ("done", null, false);
@@ -592,21 +615,48 @@ public sealed partial class ProtectionService : BackgroundService
             }
         }
 
+        }
+        finally
+        {
+            if (!ended)
+                Notify(ExitOutcome.Stopped); // stopped or crashed: the source still learns what was sold
+        }
+
+        // What the exit sold, for the source: its fills, or what the holding lost, if that is more (a fill not read back).
+        void Notify(ExitOutcome outcome)
+        {
+            ended = true;
+            var sold = soldBase;
+            if (quota is { } most)
+                sold = Math.Min(most, Math.Max(soldBase, startHeld - lastHeld));
+            try
+            {
+                _exitEnded?.Invoke(symbol, outcome, Math.Max(0m, sold));
+            }
+#pragma warning disable CA1031 // the exit is over whatever its listener does
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                LogExitCrashed(_logger, symbol, ex.GetType().Name, "exit listener: " + ex.Message);
+            }
+        }
+
         async Task<ExitOutcome> EndAsync(ExitOutcome outcome)
         {
             _blocked.TryRemove(symbol, out _);
-            var ended = _time.GetUtcNow();
+            var endedAt = _time.GetUtcNow();
             var data = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["symbol"] = symbol,
                 ["outcome"] = outcome.ToString().ToLowerInvariant(),
                 ["stop"] = Inv($"{hit.Stop}"),
                 ["triggerBid"] = Inv($"{hit.Quote.Bid}"),
+                ["triggerPrice"] = Inv($"{_trigger.PriceOf(hit.Quote)}"),
                 ["tries"] = Inv($"{tries}"),
                 ["soldSize"] = Inv($"{soldBase}"),
                 ["soldQuote"] = Inv($"{soldQuote}"),
                 ["detectionMs"] = Ms(hit.DetectedAt - hit.Quote.AsOf),
-                ["durationMs"] = Ms(ended - started),
+                ["durationMs"] = Ms(endedAt - started),
             };
             if (firstFillAt is { } first)
                 data["firstFillMs"] = Ms(first - hit.DetectedAt);
@@ -623,17 +673,8 @@ public sealed partial class ProtectionService : BackgroundService
                 data["maxSell"] = Inv($"{given}");
             if (tries > 0 || outcome == ExitOutcome.NotConfirmed)
                 await RecordAsync(Source, Inv($"stop-loss exit {symbol}: {outcome.ToString().ToLowerInvariant()}, sold {soldBase} in {tries} tries"), data).ConfigureAwait(false);
-            LogEnded(_logger, symbol, outcome.ToString(), soldBase, tries, (ended - started).TotalMilliseconds);
-            try
-            {
-                _exitEnded?.Invoke(symbol, outcome, soldBase);
-            }
-#pragma warning disable CA1031 // the exit is over whatever its listener does
-            catch (Exception ex)
-#pragma warning restore CA1031
-            {
-                LogExitCrashed(_logger, symbol, ex.GetType().Name, "exit listener: " + ex.Message);
-            }
+            LogEnded(_logger, symbol, outcome.ToString(), soldBase, tries, (endedAt - started).TotalMilliseconds);
+            Notify(outcome);
             return outcome;
         }
     }
@@ -748,8 +789,8 @@ public sealed partial class ProtectionService : BackgroundService
 
     private static string Inv(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Stop hit {Symbol}: bid {Bid} at or below stop {Stop}, detected {DetectionMs} ms after the quote")]
-    private static partial void LogHit(ILogger logger, string symbol, decimal bid, decimal stop, double detectionMs);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Stop hit {Symbol}: {Price} at or below stop {Stop}, detected {DetectionMs} ms after the quote")]
+    private static partial void LogHit(ILogger logger, string symbol, decimal price, decimal stop, double detectionMs);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Stop-loss sell {Symbol} try {Try}: {Size} {Status} ({Rule}), filled {Filled}, answered in {SubmitMs} ms")]
     private static partial void LogTry(ILogger logger, string symbol, int @try, decimal size, string status, string rule, decimal filled, double submitMs);

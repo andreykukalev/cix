@@ -31,7 +31,8 @@ public sealed class GuardTests
             {
                 OnFresh = Guard.OnQuote, // the exit's fresh books reach the guard, as the poller hands them to it
             };
-            Rig.Quote(59_995m, 60_005m); // mid 60,000
+            Mid(60_000m);
+            Mid(60_000m); // two fresh mids: a price the guard arms at
         }
 
         public Rig Rig { get; }
@@ -163,7 +164,9 @@ public sealed class GuardTests
         Assert.Equal(0, await g.RefreshAsync());
         Assert.NotNull(g.Coin.BelowSince);
 
-        g.Mid(55_000m); // back above: the wick is over
+        g.Mid(55_000m);
+        Assert.NotNull(g.Coin.BelowSince); // one quote above could be a choppy book
+        g.Mid(55_000m); // two in a row: the wick is over
         Assert.Null(g.Coin.BelowSince);
         g.Hold(53_000m, TimeSpan.FromMinutes(2));
 
@@ -231,6 +234,9 @@ public sealed class GuardTests
         await g.RefreshAsync();
         g.Rig.Exchange.ExtraBalances["BTC"] = 0.002m; // the owner buys more by hand
         await g.RefreshAsync();
+        Assert.Equal(70_000m, g.Coin.Peak); // one read could be wrong
+        g.Mid(67_000m);
+        await g.RefreshAsync();
 
         Assert.Equal((67_000m, 63_650m), (g.Coin.Peak, g.Coin.FirstStop)); // re-armed: 5% under 67,000, not under the old peak
         Assert.Single(g.GuardEntries("re-armed"));
@@ -294,6 +300,7 @@ public sealed class GuardTests
         Assert.Single(g.GuardEntries("disarmed"));
 
         g.Mid(59_000m);
+        g.Mid(59_000m);
         g.Rig.Exchange.ExtraBalances["BTC"] = 0.002m; // a new buy at 59,000
         await g.RefreshAsync();
 
@@ -312,7 +319,10 @@ public sealed class GuardTests
         Assert.Equal(0m, g.Coin.Held);
 
         g.Rig.Exchange.ExtraBalances["BTC"] = 0.003m; // the owner buys back at once, before the next refresh
+        g.Mid(50_000m);
         await g.RefreshAsync();
+        g.Mid(50_000m);
+        await g.RefreshAsync(); // the second read that shows it
 
         Assert.Equal((50_000m, 0, 0.003m), (g.Coin.Peak, g.Coin.Stage, g.Coin.Held));
         Assert.Single(g.GuardEntries("re-armed"));
@@ -338,6 +348,108 @@ public sealed class GuardTests
         Assert.Equal(0.001m, ProtectionRig.D(g.Protection.Orders()[1].Data!["requestedSize"]));
         Assert.Equal(0m, await g.Protection.Held()); // the paper account: the guard sold what it held, no more
         Assert.Equal(0.005m, (await g.Rig.Exchange.GetBalancesAsync(CancellationToken.None)).Single(b => b.Currency == "BTC").Total);
+    }
+
+    [Fact]
+    public async Task ACoinIsNeverArmedAtOneSpike()
+    {
+        var g = new GuardRig();
+        g.Mid(60_000m);
+        g.Mid(80_000m); // a thin ask lifts one mid
+
+        await g.RefreshAsync();
+
+        Assert.Equal((60_000m, 54_000m), (g.Coin.Peak, g.Coin.FirstStop)); // the lower of the last two
+    }
+
+    [Fact]
+    public async Task OneHigherRead_DoesNotReArm()
+    {
+        var g = new GuardRig();
+        await g.RefreshAsync();
+        g.Mid(70_000m);
+        g.Mid(70_000m);
+        g.Mid(65_000m);
+
+        g.Rig.Exchange.ExtraBalances["BTC"] = 0.002m; // one read shows twice the coins
+        await g.RefreshAsync();
+        g.Rig.Exchange.ExtraBalances.Clear();
+        await g.RefreshAsync();
+
+        Assert.Equal((70_000m, 0.002m), (g.Coin.Peak, g.Coin.Held)); // the stops stay under the old peak
+        Assert.Empty(g.GuardEntries("re-armed"));
+    }
+
+    [Fact]
+    public async Task WhileAnExitRuns_BalanceReadsChangeNothing_AndItsSalesComeOffOnce()
+    {
+        var g = new GuardRig(btc: 0.004m);
+        await g.RefreshAsync();
+        Assert.Equal(0.002m, g.Guard.MaxSell(Btc, 0.004m)); // an exit starts: half
+
+        g.Rig.Exchange.ExtraBalances["BTC"] = -0.001m; // its first fill, as two reads show it
+        await g.RefreshAsync();
+        await g.RefreshAsync();
+        Assert.Equal(0.004m, g.Coin.Held);
+
+        g.Guard.OnExitEnded(Btc, ExitOutcome.Recovered, 0.001m);
+        g.Rig.Time.Advance(GuardService.AfterSaleGrace + TimeSpan.FromSeconds(1));
+        g.Mid(60_000m);
+        await g.RefreshAsync();
+
+        Assert.Equal((0.003m, 0, 60_000m), (g.Coin.Held, g.Coin.Stage, g.Coin.Peak)); // not re-armed "after a buy"
+        Assert.Empty(g.GuardEntries("re-armed"));
+        Assert.Equal(0.001m, g.Guard.MaxSell(Btc, 0.003m)); // what is left of the first half
+    }
+
+    [Fact]
+    public async Task AfterTheFirstHalf_TheRestWaitsForItsOwnStopAndConfirmation()
+    {
+        var g = new GuardRig(confirm: TimeSpan.FromMinutes(3));
+        await g.RefreshAsync(); // half at 54,000, the rest at 51,000
+
+        g.Hold(53_000m, TimeSpan.FromMinutes(3));
+        Assert.Equal(1, await g.RefreshAsync());
+
+        Assert.Equal((1, 0.001m), (g.Rig.Store.Current.Guard!.Coins![Btc].Stage, g.Rig.Store.Current.Guard.Coins[Btc].Held)); // saved at once
+        Assert.Null(g.Trigger.StopFor(Btc));
+        Assert.Equal(0, await g.RefreshAsync());
+        g.Mid(53_000m);
+        Assert.Equal(0, await g.RefreshAsync());
+        Assert.Equal(0.001m, await g.Protection.Held());
+    }
+
+    [Fact]
+    public async Task APartOfTheFirstHalfSold_ThenARecovery_LeavesTheRestOfTheHalfAtTheFirstStop()
+    {
+        var g = new GuardRig(btc: 0.004m);
+        await g.RefreshAsync();
+        g.Protection.Book = (_, n) => n == 1
+            ? new MarketQuote(Btc, 52_995m, 0.0005m, 53_005m, 0.01m, g.Rig.Time.GetUtcNow()) // only 0.0005 bid
+            : new MarketQuote(Btc, 59_995m, 0.01m, 60_005m, 0.01m, g.Rig.Time.GetUtcNow()); // back up
+        g.Mid(53_000m);
+
+        Assert.Equal(1, await g.RefreshAsync());
+
+        Assert.Equal(0.0035m, await g.Protection.Held());
+        Assert.Equal((0, 0.0035m), (g.Coin.Stage, g.Coin.Held));
+        Assert.Equal(0.0015m, g.Guard.MaxSell(Btc, 0.0035m)); // the rest of the half, at the first stop
+    }
+
+    [Fact]
+    public async Task WithoutAQuota_TheExitSellsNothing()
+    {
+        var rig = new Rig(btc: 0.002m, protectiveOnly: true);
+        var trigger = new ProtectionTrigger(rig.Time, onMid: true);
+        var protection = new ProtectionRig(rig, stops: _ => Task.FromResult<IReadOnlyDictionary<string, decimal>?>(new Dictionary<string, decimal>()),
+            trigger: trigger, maxSell: (_, _) => null);
+        trigger.Set(Btc, 61_000m);
+
+        Assert.Equal(1, await protection.Service.RefreshAsync(CancellationToken.None));
+        await protection.Service.WhenIdleAsync();
+
+        Assert.Equal(0.002m, await protection.Held());
+        Assert.Empty(protection.Orders());
     }
 
     [Fact]
@@ -370,7 +482,7 @@ public sealed class GuardTests
 
         var coin = Assert.Single(restarted.Coins);
         Assert.Equal((70_000m, 1, 0.002m, 59_500m), (coin.Peak, coin.Stage, coin.Held, coin.Stop));
-        Assert.Equal(0.002m, restarted.MaxSell(Btc)); // the rest, not half of it
+        Assert.Equal(0.002m, restarted.MaxSell(Btc, 0.002m)); // the rest, not half of it
     }
 
     [Fact]
@@ -437,12 +549,16 @@ public sealed class GuardTests
 
         g.Rig.Time.Advance(TimeSpan.FromMinutes(5)); // no fresh price
         g.Rig.Exchange.ExtraBalances["BTC"] = 0.002m; // the owner buys
-        var stops = await g.Guard.StopsAsync(CancellationToken.None);
+        await g.Guard.StopsAsync(CancellationToken.None);
+        var stops = await g.Guard.StopsAsync(CancellationToken.None); // the second read that shows it
 
         Assert.Empty(stops!);
         Assert.Null(g.Trigger.StopFor(Btc)); // the old stop would sell the new buy at once
+        Assert.Equal([Btc], g.Guard.Waiting);
+        g.Mid(50_000m);
         g.Mid(50_000m);
         await g.Guard.StopsAsync(CancellationToken.None);
+        Assert.Empty(g.Guard.Waiting);
         Assert.Equal((50_000m, 0.004m), (g.Coin.Peak, g.Coin.Held));
     }
 
@@ -546,7 +662,7 @@ public sealed class GuardTests
             new InMemoryEngineStatusStore(), new DependencyHealth(), g.Rig.Time, NullLogger<EngineStatusService>.Instance,
             tradable: g.Rig.Tradable, guard: g.Guard).Build().Guard!;
 
-        Assert.Equal((0.07m, (string?)null, Rig.T0, 180, 1.5m), (status.DropFraction, status.SetBy, status.RefreshedAt!.Value, status.ConfirmForSeconds, status.SecondStopFactor));
+        Assert.Equal((0.07m, (string?)null, Rig.T0, 180, 1.5m), (status.DropFraction, status.SetBy, status.RefreshedAt!.Value - TimeSpan.FromSeconds(4), status.ConfirmForSeconds, status.SecondStopFactor));
         Assert.Equal(["BTC-EUR", "ETH-EUR"], status.Symbols);
         var coin = Assert.Single(status.Coins);
         Assert.Equal((Btc, 60_000m, 55_800m, 53_700m, false), (coin.Symbol, coin.Peak, coin.FirstStop, coin.SecondStop, coin.Armed));
