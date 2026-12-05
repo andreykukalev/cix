@@ -654,6 +654,33 @@ public sealed partial class GuardService : IQuoteListener
         }
     }
 
+    /// <summary>
+    /// Sets the fall that sells the first half, as the owner asked from the dashboard: saved with the engine state, journaled
+    /// (<c>drop-set</c>), and applied from the next quote. Returns the fall it replaced.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The fall is outside <see cref="GuardOptions.MinDropFraction"/> to
+    /// <see cref="GuardOptions.MaxDropFraction"/>.</exception>
+    /// <exception cref="IOException">The engine state couldn't be saved; nothing changed.</exception>
+    public async Task<decimal> SetDropAsync(decimal fraction, string by)
+    {
+        if (!GuardOptions.IsValidDrop(fraction))
+            throw new ArgumentOutOfRangeException(nameof(fraction), fraction, "The fall must be between 2% and 20%.");
+        var before = DropFraction;
+        var now = _time.GetUtcNow();
+        lock (_saveGate)
+            _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { DropFraction = fraction, SetBy = by, SetAt = now } });
+        var data = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["event"] = "drop-set",
+            ["dropFraction"] = Inv($"{fraction}"),
+            ["dropBefore"] = Inv($"{before}"),
+            ["setBy"] = by,
+        };
+        await RecordAsync(Inv($"the fall that sells set to {fraction:P1} (was {before:P1}) by {by}; the rest sells at {fraction * GuardOptions.SecondStopFactor:P1}"), data)
+            .ConfigureAwait(false);
+        return before;
+    }
+
     private static string Inv(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Guard: {Summary}")]
@@ -705,6 +732,10 @@ public static class GuardRegistration
                 execution.CancelAllOwnOrdersAsync);
         });
         services.AddSingleton<IQuoteListener>(sp => sp.GetRequiredService<GuardService>());
+
+        // The Watchdog field on the dashboard: guard-settings requests in the requests container (AddCixManualRequests).
+        services.AddSingleton<GuardSettingsService>();
+        services.AddHostedService(sp => sp.GetRequiredService<GuardSettingsService>());
         return services;
     }
 }
