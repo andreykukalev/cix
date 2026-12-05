@@ -66,7 +66,7 @@ const BODY = STRATEGY_BODY;
 
 test('the owner endpoints are registered under /api/owner, and the paper buy and sell requests are gone', () => {
   assert.deepEqual(Object.values(routes).map((r) => r.route).sort(),
-    ['owner/analyst-requests', 'owner/analyst-requests/{day}/{id}', 'owner/control-requests', 'owner/control-requests/{day}/{id}', 'owner/pair-requests', 'owner/pair-requests/{day}/{id}', 'owner/pairs',
+    ['owner/analyst-requests', 'owner/analyst-requests/{day}/{id}', 'owner/control-requests', 'owner/control-requests/{day}/{id}', 'owner/guard-requests', 'owner/guard-requests/{day}/{id}', 'owner/pair-requests', 'owner/pair-requests/{day}/{id}', 'owner/pairs',
       'owner/stocks-portfolio', 'owner/stocks-switch', 'owner/stocks-trade', 'owner/strategies', 'owner/strategy-requests', 'owner/strategy-requests/{day}/{id}']);
 });
 
