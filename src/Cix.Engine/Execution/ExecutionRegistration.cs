@@ -104,12 +104,14 @@ public static class ExecutionRegistration
         if (!options.Enabled)
             return services;
 
-        services.AddSingleton<ProtectionTrigger>();
+        // The guard's stops are reached by the mid, not the bid (ADR-0033).
+        services.AddSingleton(sp => new ProtectionTrigger(sp.GetRequiredService<TimeProvider>(), onMid: guard));
         services.AddSingleton<IQuoteListener>(sp => sp.GetRequiredService<ProtectionTrigger>());
         services.AddSingleton(sp =>
         {
             var poller = sp.GetRequiredService<MarketDataPoller>();
             var trigger = sp.GetRequiredService<ProtectionTrigger>();
+            var guardService = guard ? sp.GetRequiredService<Guard.GuardService>() : null;
             return new ProtectionService(
                 sp.GetRequiredService<ExecutionService>(),
                 trigger,
@@ -121,7 +123,9 @@ public static class ExecutionRegistration
                 sp.GetRequiredService<TimeProvider>(),
                 sp.GetRequiredService<ILogger<ProtectionService>>(),
                 strategy: () => sp.GetService<Strategy.IStrategySpecStore>()?.Active?.Label,
-                stops: guard ? sp.GetRequiredService<Guard.GuardService>().StopsAsync : null);
+                stops: guardService is null ? null : guardService.StopsAsync,
+                maxSell: guardService is null ? null : guardService.MaxSell,
+                exitEnded: guardService is null ? null : guardService.OnExitEnded);
         });
         services.AddHostedService(sp => sp.GetRequiredService<ProtectionService>());
         return services;

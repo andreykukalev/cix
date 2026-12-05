@@ -46,11 +46,13 @@ var tradable = new TradableSymbols(limits);
 // and its risk gate refuses every buy, whoever sends it.
 var guard = builder.Configuration.GetSection(GuardOptions.SectionName).Get<GuardOptions>() ?? new GuardOptions();
 guard.Validate();
+if (guard.Enabled && guard.GuardedSymbols.FirstOrDefault(s => !limits.Permits(s)) is { } unguardable)
+    throw new InvalidOperationException($"Guard:Symbols has {unguardable}, which the limits file doesn't permit: the guard couldn't sell it.");
 
 // Fails fast if configured limits exceed the hard ceilings.
 builder.Services.AddSingleton(limits);
 builder.Services.AddSingleton(tradable);
-builder.Services.AddSingleton(new RiskGate(limits, tradable: tradable, buysAllowed: !guard.Enabled));
+builder.Services.AddSingleton(new RiskGate(limits, tradable: tradable, protectiveOnly: guard.Enabled));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton(new TradingContext(mode));
 

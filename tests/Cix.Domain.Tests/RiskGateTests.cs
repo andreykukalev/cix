@@ -63,11 +63,11 @@ public sealed class RiskGateTests
         Assert.Equal("kill-switch", verdict.Rule);
     }
 
-    /// <summary>The guard's gate (ADR-0033): sells only.</summary>
+    /// <summary>The guard's gate (ADR-0033): protective exits only.</summary>
     private static RiskGate GuardGate()
     {
         var l = Limits();
-        return new(l, new FixedTime(Now), new TradableSymbols(l, [Btc]), buysAllowed: false);
+        return new(l, new FixedTime(Now), new TradableSymbols(l, [Btc]), protectiveOnly: true);
     }
 
     [Fact]
@@ -77,27 +77,37 @@ public sealed class RiskGateTests
 
         var verdict = gate.Evaluate(Buy(0.0006m), Portfolio(), Market()); // within every other limit
 
-        Assert.False(gate.BuysAllowed);
-        Assert.Equal((RiskOutcome.Rejected, "sells-only"), (verdict.Outcome, verdict.Rule));
+        Assert.True(gate.ProtectiveOnly);
+        Assert.Equal((RiskOutcome.Rejected, RiskGate.GuardOnlyRule), (verdict.Outcome, verdict.Rule));
         Assert.Null(verdict.Order);
     }
 
     [Fact]
-    public void Evaluate_GuardGate_LetsSellsAndStopLossSellsThrough()
+    public void Evaluate_GuardGate_RefusesAnOrdinarySell()
     {
-        var gate = GuardGate();
+        // An agent's or a dashboard sell of the owner's coins: only the guard's own stop-loss sells pass.
+        var verdict = GuardGate().Evaluate(Sell(0.0001m), Portfolio(btcPosition: 50m), Market());
 
-        var sell = gate.Evaluate(Sell(0.0001m), Portfolio(btcPosition: 50m), Market());
-        var stop = gate.Evaluate(StopSell(0.0001m), Portfolio(btcPosition: 50m, kill: true), Market());
-
-        Assert.Equal(RiskOutcome.Accepted, sell.Outcome);
-        Assert.Equal(RiskOutcome.Accepted, stop.Outcome);
+        Assert.Equal((RiskOutcome.Rejected, RiskGate.GuardOnlyRule), (verdict.Outcome, verdict.Rule));
     }
 
     [Fact]
-    public void Evaluate_DefaultGate_AllowsBuys()
+    public void Evaluate_GuardGate_LetsStopLossSellsThrough_EvenWithTheKillSwitchEngaged()
     {
-        Assert.True(Gate().BuysAllowed);
+        var gate = GuardGate();
+
+        var stop = gate.Evaluate(StopSell(0.0001m), Portfolio(btcPosition: 50m), Market());
+        var halted = gate.Evaluate(StopSell(0.0001m), Portfolio(btcPosition: 50m, kill: true), Market());
+
+        Assert.Equal(RiskOutcome.Accepted, stop.Outcome);
+        Assert.Equal(RiskOutcome.Accepted, halted.Outcome);
+    }
+
+    [Fact]
+    public void Evaluate_DefaultGate_AllowsEveryKindOfOrder()
+    {
+        Assert.False(Gate().ProtectiveOnly);
+        Assert.Equal(RiskOutcome.Accepted, Gate().Evaluate(Sell(0.0001m), Portfolio(btcPosition: 50m), Market()).Outcome);
     }
 
     private static OrderIntent StopSell(decimal size, decimal price = 49_600m) =>

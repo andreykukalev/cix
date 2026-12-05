@@ -50,10 +50,11 @@ public sealed record EngineStatus(
     GuardStatus? Guard = null);
 
 /// <summary>
-/// The guard (ADR-0033): the fall from the peak that sells, who set it and when, and each guarded coin the account holds with
-/// its peak and the stop that trails it. Absent when the engine isn't the guard.
+/// The guard, Watchdog on the dashboard (ADR-0033): the fall from the peak that sells the first half, who set it and when, and
+/// each guarded coin the account holds with its peak and stops. Absent when the engine isn't the guard.
 /// </summary>
-/// <param name="DropFraction">As a fraction: 0.1 = 10%.</param>
+/// <param name="DropFraction">As a fraction: 0.1 = 10%. The rest sells at <paramref name="SecondStopFactor"/> times it.</param>
+/// <param name="ConfirmForSeconds">How long the mid must stay at or below a stop before it sells.</param>
 /// <param name="SetBy">Who set it; null while the configured default applies.</param>
 /// <param name="Symbols">The guarded pairs, held or not.</param>
 /// <param name="RefreshedAt">When the stops were last worked out from the balances.</param>
@@ -63,7 +64,9 @@ public sealed record GuardStatus(
     DateTimeOffset? SetAt,
     IReadOnlyList<string> Symbols,
     DateTimeOffset? RefreshedAt,
-    IReadOnlyList<Cix.Engine.Guard.GuardCoinView> Coins);
+    IReadOnlyList<Cix.Engine.Guard.GuardCoinView> Coins,
+    decimal SecondStopFactor = Cix.Engine.Guard.GuardOptions.SecondStopFactor,
+    int ConfirmForSeconds = 0);
 
 /// <summary>
 /// The engine's stop-loss exits (<see cref="ProtectionService"/>), which run whatever the strategy, the agents or a halt do.
@@ -306,7 +309,8 @@ public sealed partial class EngineStatusService(
         if (guard is null)
             return null;
         var saved = execution.GuardState;
-        return new GuardStatus(guard.DropFraction, saved?.SetBy, saved?.SetAt, guard.Symbols, guard.RefreshedAt, guard.Coins);
+        return new GuardStatus(guard.DropFraction, saved?.SetBy, saved?.SetAt, guard.Symbols, guard.RefreshedAt, guard.Coins,
+            ConfirmForSeconds: (int)guard.ConfirmFor.TotalSeconds);
     }
 
     private FiltersStatus? Filters()

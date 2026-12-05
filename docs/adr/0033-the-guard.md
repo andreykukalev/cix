@@ -7,28 +7,35 @@
 
 On 4–5 December 2026 the live engine, paused by the owner since 23 November, sold about 868 EUR of BTC and ETH in eight immediate-or-cancel limit sells, and sold each BTC buy the owner made by hand within minutes. The cause: on 15 November the trader bought 6 EUR of BTC, ETH, SOL, XRP and DOGE in a crash play (ADR-0031) with stops 25% below. For a held coin with no plan in the state, `PositionPlans.LoadAsync` takes the stop of the engine's latest buy in the last 30 days from the journal and applies it to the coin's whole balance, so the stop of a 6 EUR buy protected (and sold) the owner's own coins. A pause stops buys and agents, never stop-loss sells (ADR-0018, ADR-0020), and nothing told the owner a sale happened.
 
-The owner then decided (thread "Превратить CIX в охранника BTC и ETH", 2026-12-05): CIX stops trading. The owner buys and sells BTC and ETH by hand in the sub-account, for example within a range for a month, and CIX only guards them: if a coin falls sharply, it sells early to cap the loss. The owner sets the fall that sells, about 5% when rumours make them nervous and 10% when the market is calm. No strategy, no analyst, no other coins.
+The owner then decided (thread "Превратить CIX в охранника BTC и ETH", 2026-12-05): CIX stops trading. The owner buys and sells BTC and ETH by hand in the sub-account, for example within a range for a month, and CIX only guards them: if a coin falls sharply, it sells early to cap the loss. The owner sets the fall that sells, about 5% when rumours make them nervous and 10% when the market is calm. No strategy, no analyst, no other coins. On 5 December one sale took all their ETH at the bottom of a wick, so they asked that the guard sell by halves.
 
 ## Decision
 
-**The engine becomes a guard** when `Guard:Enabled` is true (in `appsettings.json` since this ADR, so every engine built from it is one):
+**The engine becomes a guard**, called Watchdog on the dashboard (the owner's name for it), when `Guard:Enabled` is true (in `appsettings.json` since this ADR, so every engine built from it is one):
 
-- **No buys at all.** The risk gate is built with `buysAllowed: false` and refuses every buy (`sells-only`), whoever sends it: an agent, a dashboard request, anything added later.
+- **Only its own stop-loss sells.** The risk gate is built with `protectiveOnly: true` and refuses every order that isn't a protective exit (`guard-only`), whoever sends it: no buy and no other sell of the owner's coins, from an agent, a dashboard request or anything added later. These refusals never count toward the reject streak that engages the kill switch.
+- **The owner's orders are the owner's.** The kill switch and the drawdown halt cancel only the orders the engine placed (`ExecutionService.OwnOrdersOnly`). At its first refresh the guard cancels the engine's own orders left from its trading days, so none holds the owner's coins.
 - **No strategy run, scan or agents.** The scanner is registered for the code that reads it but never scans, so it sends no exits and raises no stops; agent runs are off, so the trader and analyst jobs are never queued; the Binance feed doesn't run.
 - **The guard's stops are the only stops.** `ProtectionService` takes its stops from `GuardService` instead of the position plans, so no old buy in the journal or the state sets a stop again.
+- Startup fails if a guarded pair isn't one the limits file permits: the guard couldn't sell it.
 
-**The rule.** For each guarded pair (`Guard:Symbols`, BTC-EUR and ETH-EUR) the account holds, worth at least 1 EUR: sell all of it once a valid, fresh bid is `DropFraction` or more below the coin's peak, the highest valid bid since the guard armed it.
+**The rule.** For each guarded pair (`Guard:Symbols`, BTC-EUR and ETH-EUR) the account holds, worth at least 1 EUR, with X the owner's `DropFraction`:
 
-- A coin is **armed** at the bid of the moment the guard first sees it held, and **re-armed** at the bid of the moment its total balance (free and reserved) grows by more than 0.1%: the owner bought more. So a buy is never sold for a fall that happened before it. The price of re-arming: after a top-up, the stop for the coins already held moves down to the new peak's.
-- A sale by the owner keeps the peak. Once nothing (or dust) is held, the coin is disarmed; the next buy arms it afresh.
-- The peak follows every valid quote in memory (tickers every 2 seconds, books) and is saved with the engine state (`guard` in `engine-state-live`) at each 30-second refresh where it changed, so a restart keeps it. A quote that isn't valid (crossed, zero) never moves it.
-- The sale is the protection's, unchanged (ADR-0020): confirmed on a fresh order book, immediate-or-cancel limits no lower than `MaxEmergencySlippageFraction` under the mid, through the risk gate, through a pause, retried until nothing is left. The live limits file is untouched: a protective sell isn't capped by `MaxOrderQuote`.
-- `DropFraction` is between 2% and 20%, 10% until the owner sets one. Setting it from the dashboard, and the guard's status there, come in the next change; the engine status already carries `guard` (the drop, each coin's held size, peak and stop).
-- Every arm, re-arm and disarm is journaled (kind `guard`); each sale as today (`order`, `fill`, `protective-exit`).
+- **The peak** is the highest confirmed mid price since the guard armed the coin. A fresh mid raises it only together with the one before it, to the lower of the two, so a single spike in a thin book can't lift the stops.
+- **Two halves.** Half of what was held sells once the mid is X below the peak, the rest once it is 1.5×X below (15% for a 10% drop). A new peak after the first half sold starts again: half of what is left first.
+- **Confirmation.** A stop sells only once the mid has stayed at or below it for `Guard:ConfirmFor` (3 minutes; 0 to 15): a wick shorter than that sells nothing. The mid, not the bid, is compared with the stop, here and on the fresh book the sale confirms on, so a thin book's bid wick doesn't sell either.
+- A coin is **armed** at the mid of the moment the guard first sees it held, and **re-armed** at the mid of the moment its total balance (free and reserved) grows by more than 0.1%: the owner bought more. So a buy is never sold for a fall that happened before it. The price of re-arming: after a top-up, the stops for the coins already held move down to the new peak's. A buy seen without a fresh price leaves the coin with no stop until there is one.
+- A sale by the owner keeps the peak. A lower balance, or none, is believed only when two reads in a row show it, so one wrong read neither loosens a stop nor disarms a coin. Once nothing (or dust) is held, the coin is disarmed; the next buy arms it afresh.
+- Each exit sells at most its share: what is left of the first half, then what the guard counted held. Coins the owner buys during an exit aren't sold with it, and for a minute after the guard's own sale a balance no higher than before it is taken for a read from before the sale, not a buy.
+- The coins live in memory. The guard follows every valid quote, arms a stop on the protection's trigger once confirmed and drops it as soon as the mid is back above. They are saved with the engine state (`guard` in the state document) at each 30-second refresh where something changed, best-effort, so a restart keeps the peaks and stages; the confirmation starts again.
+- The sale is the protection's, unchanged (ADR-0020): confirmed on a fresh order book, immediate-or-cancel limits no lower than `MaxEmergencySlippageFraction` under the mid, through the risk gate, through a pause, retried until its share is sold. The limits files are untouched: a protective sell isn't capped by `MaxOrderQuote`.
+- `DropFraction` is between 2% and 20%, 10% until the owner sets one (a saved value out of range is ignored). Setting it from the dashboard, and the Watchdog view there, come in the next change; the engine status already carries `guard` (the drop, the confirmation, each coin's held size, peak, stage and both stops).
+- Every arm, re-arm and disarm is journaled (kind `guard`); each sale as before (`order`, `fill`, `protective-exit`, the latter with `maxSell`).
 
 ## Alternatives considered
 
 - **A fixed stop under the buy price.** Simple, but it never follows a rise, so a coin that rose 30% and fell back gives everything back. The trailing peak gives the "fall from the top" the owner described.
+- **Selling everything at one stop, on the bid** (this ADR's first draft). Simple, but one wick sold all the owner's ETH at the bottom on 5 December. Halves, the mid and a confirmation keep half for a recovery.
 - **A fall within a window (X% in 24 hours).** Catches crashes but misses a slow slide, and a sharp hourly wick inside the window sells as readily. It may be added beside the trailing stop if the owner wants it.
 - **Keeping the strategy and making the plans size-aware** (a plan's stop sells only what the engine bought). It fixes the bug but not the owner's goal: they no longer want the engine to trade.
 - **Deleting the strategy, scanner and agent code.** The switch keeps them dormant and the change small; deleting them is a later clean-up once the guard has run.
@@ -36,9 +43,11 @@ The owner then decided (thread "Превратить CIX в охранника B
 
 ## Consequences
 
-- The engine reaches the exchange only to read and to sell guarded coins. The trader and analyst jobs in Azure stay deployed but idle; removing them is the owner's `provision.ps1` change.
-- Reconciliation still notices the owner's trades and deposits and records them (the kill switch's "also" causes, ADR-0030's capital moves). With buys refused anyway, a halt changes nothing the guard does; the dashboard may still show it.
+- The engine reaches the exchange only to read, to sell guarded coins and to cancel its own orders. The trader and analyst jobs in Azure stay deployed but idle; removing them is a later change to the deploy and `provision.ps1`.
+- Reconciliation still notices the owner's trades and deposits and records them (the kill switch's "also" causes, ADR-0030's capital moves). A halt changes nothing the guard does and cancels none of the owner's orders; the dashboard may still show it.
 - Coins other than BTC and ETH are never sold by the engine, whatever the account holds.
-- If the owner's own open sell order reserves the coins when the stop is hit, the guard sells only what is free and reports the exit blocked (`coins-reserved`) until the coins are free. Whether it should cancel the owner's order first is the owner's call, still open.
+- If the owner's own open sell order reserves the coins when a stop is hit, the guard sells only what is free and reports the exit blocked (`coins-reserved`) until the coins are free; it never cancels the owner's orders. Whether it should is the owner's call, still open.
+- A holding worth less than about twice the exchange minimum can't be split: its first half is below the minimum, so the guard moves on to the second stop and sells it all there.
+- In a crash the confirmation costs up to three minutes of further fall: the price of not selling at a wick's bottom.
 - No push notification yet: the journal and the dashboard show each sale.
-- Docker Compose still starts the trader and analyst loops; with buys refused they can only sell. Compose isn't how the live engine runs.
+- Docker Compose still starts the trader and analyst loops; the gate refuses all their orders. Compose isn't how the live engine runs.

@@ -56,16 +56,25 @@ internal sealed class ProtectionRig
 
     private int _books;
 
-    public ProtectionRig(Rig rig, ProtectionOptions? options = null, Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null)
+    public ProtectionRig(
+        Rig rig,
+        ProtectionOptions? options = null,
+        Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null,
+        ProtectionTrigger? trigger = null,
+        Func<string, decimal?>? maxSell = null,
+        Action<string, ExitOutcome, decimal>? exitEnded = null)
     {
         Rig = rig;
         Options = options ?? new ProtectionOptions();
-        Trigger = new ProtectionTrigger(rig.Time);
+        Trigger = trigger ?? new ProtectionTrigger(rig.Time);
         Service = new ProtectionService(
             rig.Execution, Trigger, rig.State, FreshQuoteAsync, rig.Journal, rig.Tradable?.Limits ?? Rig.Limits, Options, rig.Time,
             NullLogger<ProtectionService>.Instance, delay: (d, _) => { rig.Time.Advance(d); return Task.CompletedTask; }, strategy: () => "safe.v2",
-            stops: stops);
+            stops: stops, maxSell: maxSell, exitEnded: exitEnded);
     }
+
+    /// <summary>Another listener the fresh books go to, as the poller hands them to every listener but the trigger.</summary>
+    public Action<MarketQuote>? OnFresh { get; set; }
 
     public Rig Rig { get; }
     public ProtectionOptions Options { get; }
@@ -102,7 +111,11 @@ internal sealed class ProtectionRig
             throw new ExchangeException("Service unavailable.", 503);
         var quote = scripted ?? (Rig.State.Quote(symbol) is { } latest ? latest with { AsOf = Rig.Time.GetUtcNow() } : null);
         if (quote is not null)
+        {
             Feed(quote);
+            OnFresh?.Invoke(quote);
+        }
+
         return Task.FromResult(quote);
     }
 

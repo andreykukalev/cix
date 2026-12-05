@@ -60,8 +60,22 @@ public sealed record StopHit(string Symbol, decimal Stop, MarketQuote Quote, Dat
 /// Watches every quote the engine receives for the armed stops, and queues a hit for <see cref="ProtectionService"/>. Holds no
 /// other service, so the market-data poller can hand it quotes while the service asks the poller for fresh ones.
 /// </summary>
-public sealed class ProtectionTrigger(TimeProvider time) : IQuoteListener
+/// <param name="onMid">
+/// Compare the mid with the stop instead of the bid: the guard's (ADR-0033), so a thin book's bid wick doesn't sell. The
+/// sell itself is priced as always, from the mid down to the emergency band.
+/// </param>
+public sealed class ProtectionTrigger(TimeProvider time, bool onMid = false) : IQuoteListener
 {
+    /// <summary>Whether the mid, not the bid, is what reaches a stop.</summary>
+    public bool OnMid => onMid;
+
+    /// <summary>The price compared with a stop: the bid, or the mid (<see cref="OnMid"/>).</summary>
+    public decimal PriceOf(MarketQuote quote)
+    {
+        ArgumentNullException.ThrowIfNull(quote);
+        return onMid ? quote.Mid : quote.Bid;
+    }
+
     private readonly Lock _gate = new();
     private Dictionary<string, decimal> _stops = new(StringComparer.Ordinal);
     private readonly Channel<StopHit> _hits = Channel.CreateUnbounded<StopHit>(new UnboundedChannelOptions { SingleReader = true });
@@ -89,6 +103,23 @@ public sealed class ProtectionTrigger(TimeProvider time) : IQuoteListener
         }
     }
 
+    /// <summary>Arms one coin's stop, or drops it (null), leaving the others as they are.</summary>
+    public void Set(string symbol, decimal? stop)
+    {
+        var key = MarketDataPoller.NormaliseSymbol(symbol);
+        lock (_gate)
+        {
+            if (stop is > 0)
+            {
+                if (_stops.TryGetValue(key, out var was) && was == stop.Value)
+                    return;
+                _stops = new Dictionary<string, decimal>(_stops, StringComparer.Ordinal) { [key] = stop.Value };
+            }
+            else if (_stops.ContainsKey(key))
+                _stops = _stops.Where(s => s.Key != key).ToDictionary(s => s.Key, s => s.Value, StringComparer.Ordinal);
+        }
+    }
+
     /// <summary>The armed stop for <paramref name="symbol"/>, if any.</summary>
     public decimal? StopFor(string symbol)
     {
@@ -109,7 +140,7 @@ public sealed class ProtectionTrigger(TimeProvider time) : IQuoteListener
     public void OnQuote(MarketQuote quote)
     {
         ArgumentNullException.ThrowIfNull(quote);
-        if (!quote.IsValid || StopFor(quote.Symbol) is not { } stop || quote.Bid > stop)
+        if (!quote.IsValid || StopFor(quote.Symbol) is not { } stop || PriceOf(quote) > stop)
             return;
         _hits.Writer.TryWrite(new StopHit(MarketDataPoller.NormaliseSymbol(quote.Symbol), stop, quote, time.GetUtcNow()));
     }
@@ -184,6 +215,8 @@ public sealed partial class ProtectionService : BackgroundService
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly Func<string?> _strategy;
     private readonly Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? _stops;
+    private readonly Func<string, decimal?>? _maxSell;
+    private readonly Action<string, ExitOutcome, decimal>? _exitEnded;
     private readonly ConcurrentDictionary<string, Task<ExitOutcome>> _running = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, BlockedExit> _blocked = new(StringComparer.Ordinal);
     private readonly Lock _startGate = new();
@@ -203,7 +236,9 @@ public sealed partial class ProtectionService : BackgroundService
         ILogger<ProtectionService> logger,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<string?>? strategy = null,
-        Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null)
+        Func<CancellationToken, Task<IReadOnlyDictionary<string, decimal>?>>? stops = null,
+        Func<string, decimal?>? maxSell = null,
+        Action<string, ExitOutcome, decimal>? exitEnded = null)
     {
         options.Validate();
         _execution = execution;
@@ -218,6 +253,8 @@ public sealed partial class ProtectionService : BackgroundService
         _delay = delay ?? ((d, ct) => Task.Delay(d, time, ct));
         _strategy = strategy ?? (() => null);
         _stops = stops;
+        _maxSell = maxSell;
+        _exitEnded = exitEnded;
     }
 
     /// <summary>
@@ -269,7 +306,7 @@ public sealed partial class ProtectionService : BackgroundService
         var now = _time.GetUtcNow();
         foreach (var (symbol, stop) in _trigger.Armed)
         {
-            if (_market.Quote(symbol) is { IsValid: true } quote && now - quote.AsOf <= _options.MaxQuoteAge && quote.Bid <= stop
+            if (_market.Quote(symbol) is { IsValid: true } quote && now - quote.AsOf <= _options.MaxQuoteAge && _trigger.PriceOf(quote) <= stop
                 && Start(new StopHit(symbol, stop, quote, now)))
                 started++;
         }
@@ -330,6 +367,19 @@ public sealed partial class ProtectionService : BackgroundService
         var cancelledOwn = false;
         decimal soldBase = 0m, soldQuote = 0m;
         DateTimeOffset? firstFillAt = null;
+        // The most this exit may sell (the guard's half, ADR-0033), as the stops' source gave it when the exit started; null
+        // is all of it.
+        decimal? quota = null;
+        try
+        {
+            quota = _maxSell?.Invoke(symbol);
+        }
+#pragma warning disable CA1031 // without a quota the exit sells everything, as a plain stop does: never fail a sell over it
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            LogExitCrashed(_logger, symbol, ex.GetType().Name, "quota not read, selling all: " + ex.Message);
+        }
         LogHit(_logger, symbol, hit.Quote.Bid, hit.Stop, (hit.DetectedAt - hit.Quote.AsOf).TotalMilliseconds);
 
         while (true)
@@ -401,7 +451,7 @@ public sealed partial class ProtectionService : BackgroundService
                 var now = _time.GetUtcNow();
                 if (quote is null || !quote.IsValid || now - quote.AsOf > _options.MaxQuoteAge || quote.AsOf > now)
                     return ("quote-stale", "no valid fresh order book", false);
-                if (quote.Bid > stop)
+                if (_trigger.PriceOf(quote) > stop)
                     return ("above-stop", null, false);
 
                 if (!cancelledOwn)
@@ -430,6 +480,19 @@ public sealed partial class ProtectionService : BackgroundService
                 if (!now_.HoldsPosition)
                     return ("done", null, false);
                 var sellable = now_.Sellable;
+                if (quota is { } most)
+                {
+                    // Sold what it was given, or what is left of it is below the exchange minimum: the exit is done, the rest
+                    // stays held.
+                    var left = most - soldBase;
+                    var floorValue = Math.Max(now_.MinimumQuote, 0.00000001m);
+                    if (left <= 0 || left * quote.Mid < floorValue)
+                        return ("done", null, false);
+                    // A remainder below the exchange minimum couldn't be sold later: then sell it with the part.
+                    if ((sellable - left) * quote.Mid >= floorValue)
+                        sellable = Math.Min(sellable, left);
+                }
+
                 if (sellable <= 0)
                 {
                     // Held, but nothing free: an open sell (one the cancel pass missed, or placed since) holds the coins. Cancel
@@ -511,7 +574,7 @@ public sealed partial class ProtectionService : BackgroundService
                     ["submitMs"] = Ms(answeredAt - sendAt),
                     ["fillMs"] = Ms(seenAt - answeredAt),
                     ["sinceHitMs"] = Ms(answeredAt - hit.DetectedAt),
-                    ["rationale"] = Inv($"stop-loss {symbol}: bid {quote.Bid} at or below stop {stop}"),
+                    ["rationale"] = Inv($"stop-loss {symbol}: {(_trigger.OnMid ? "mid" : "bid")} {_trigger.PriceOf(quote)} at or below stop {stop}"),
                 };
                 if (average is { } avg)
                 {
@@ -556,9 +619,21 @@ public sealed partial class ProtectionService : BackgroundService
             }
 
             // Nothing tried and nothing to sell is just a coin already sold: no entry for it.
+            if (quota is { } given)
+                data["maxSell"] = Inv($"{given}");
             if (tries > 0 || outcome == ExitOutcome.NotConfirmed)
                 await RecordAsync(Source, Inv($"stop-loss exit {symbol}: {outcome.ToString().ToLowerInvariant()}, sold {soldBase} in {tries} tries"), data).ConfigureAwait(false);
             LogEnded(_logger, symbol, outcome.ToString(), soldBase, tries, (ended - started).TotalMilliseconds);
+            try
+            {
+                _exitEnded?.Invoke(symbol, outcome, soldBase);
+            }
+#pragma warning disable CA1031 // the exit is over whatever its listener does
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                LogExitCrashed(_logger, symbol, ex.GetType().Name, "exit listener: " + ex.Message);
+            }
             return outcome;
         }
     }
