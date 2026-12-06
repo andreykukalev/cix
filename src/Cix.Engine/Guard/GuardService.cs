@@ -265,11 +265,13 @@ public sealed partial class GuardService : IQuoteListener
             if (_symbols.Contains(symbol) && coin.Held >= 0 && coin.Peak > 0)
             {
                 var stageBase = coin.StageBase > 0 ? coin.StageBase : coin.Held;
+                var stage = Math.Clamp(coin.Stage, 0, 1);
                 _coins[symbol] = new Tracked(coin with
                 {
-                    Stage = Math.Clamp(coin.Stage, 0, 1),
+                    Stage = stage,
                     StageBase = stageBase,
                     Position = coin.Position > 0 ? coin.Position : Math.Max(stageBase, coin.Held), // saved before ADR-0034
+                    StageAt = stage == 1 ? coin.StageAt ?? time.GetUtcNow() : coin.StageAt, // saved before ADR-0034: the gap runs from now
                 });
             }
         }
@@ -420,6 +422,7 @@ public sealed partial class GuardService : IQuoteListener
             t.Last = mid;
             t.FirstBelowSince = Follow(t.FirstBelowSince, mid, contiguous ? previous : null, FirstStop(t.Coin.Peak, drop));
             t.SecondBelowSince = Follow(t.SecondBelowSince, mid, contiguous ? previous : null, SecondStop(t.Coin.Peak, drop));
+            Settle(t, keep, now);
             _trigger?.Set(symbol, ArmedStop(t, drop, keep, now));
         }
     }
@@ -515,20 +518,22 @@ public sealed partial class GuardService : IQuoteListener
                 t.LastSold = (t.LastSoldAt is { } before && now - before <= AfterSaleGrace ? t.LastSold : 0m) + sold;
                 t.LastSoldAt = now;
 
-                // The buy-back signal follows the low from here; a later sale adds to what was sold since the owner's buy.
+                // The buy-back signal follows the low since the latest sale: a later sale adds to what was sold since the owner's
+                // buy and starts the wait again from its own price, so the signal never stands just after the guard sold.
                 var price = t.Last?.Value ?? t.Coin.Peak;
                 _rebuy[symbol] = _rebuy.TryGetValue(symbol, out var was)
-                    ? was with { Sold = was.Sold + sold, Low = Math.Min(was.Low, price), LowAt = price < was.Low ? now : was.LowAt, SignalAt = price < was.Low ? null : was.SignalAt }
+                    ? was with { Sold = was.Sold + sold, Low = price, LowAt = now, SignalAt = null }
                     : new GuardRebuy(sold, now, price, now);
             }
 
-            // The first half is done once its exit is (its share sold, or nothing left), or nothing of the share is left. The
-            // rest waits the stage gap from here, so a fall through both stops never sells both at once.
-            if (t.Coin.Stage == 0 && (outcome == ExitOutcome.Exited || (sold > 0 && Quota(t.Coin, t.Coin.Held, keep) <= 0)))
-            {
+            // The first half is done once its exit is (its share sold, or nothing left), or nothing worth selling of the share is
+            // left. The rest waits the stage gap from here, so a fall through both stops never sells both at once.
+            var stage = t.Coin.Stage;
+            if (stage == 0 && outcome == ExitOutcome.Exited)
                 t.Coin = t.Coin with { Stage = 1, SoldInStage = 0m, StageAt = now };
+            Settle(t, keep, now);
+            if (stage == 0 && t.Coin.Stage == 1)
                 summary = Inv($"{symbol}: the first stop's exit is done (sold {sold}); the rest sells at {SecondStop(t.Coin.Peak, drop)}, not before {now + _options.StageGap:u}");
-            }
 
             _trigger?.Set(symbol, ArmedStop(t, drop, keep, now));
             if (sold > 0 || summary is not null)
@@ -697,6 +702,7 @@ public sealed partial class GuardService : IQuoteListener
 
         void Keep(string symbol, Tracked t)
         {
+            Settle(t, keep, now);
             var stop = ArmedStop(t, drop, keep, now);
             _trigger?.Set(symbol, stop);
             if (stop is { } s)
@@ -746,12 +752,26 @@ public sealed partial class GuardService : IQuoteListener
     /// </summary>
     private decimal? ArmedStop(Tracked t, decimal drop, decimal keep, DateTimeOffset now)
     {
-        if (t.Unpriced || t.Coin.Held <= 0 || t.Last is not { } last || Quota(t.Coin, t.Coin.Held, keep) <= 0)
-            return null; // nothing to sell, or no price to sell it at
+        if (t.Unpriced || t.Coin.Held <= 0 || t.Last is not { } last || Quota(t.Coin, t.Coin.Held, keep) * last.Value < DustQuote)
+            return null; // nothing worth selling (a remainder of rounding above the kept share), or no price to sell it at
         if (RestNotBefore(t.Coin) is { } notBefore && now < notBefore)
             return null; // the rest never sells at once with the first half
         var (stop, since) = NextStop(t, drop);
         return since is { } s && now - s >= _options.ConfirmFor && last.Value <= stop ? stop : null;
+    }
+
+    /// <summary>
+    /// At stage 0, once nothing worth selling is left of the first half but coins above the kept share are (a partial first
+    /// sale that recovered, then the owner raised the kept share or sold some by hand), moves the coin to stage 1, so the
+    /// second stop guards the rest after the stage gap instead of no stop at all. Called under the gate.
+    /// </summary>
+    private static void Settle(Tracked t, decimal keep, DateTimeOffset now)
+    {
+        if (t.Coin.Stage != 0 || t.Exiting)
+            return;
+        var price = t.Last?.Value ?? t.Coin.Peak;
+        if (Quota(t.Coin, t.Coin.Held, keep) * price < DustQuote && (t.Coin.Held - Kept(t.Coin, keep)) * price >= DustQuote)
+            t.Coin = t.Coin with { Stage = 1, SoldInStage = 0m, StageAt = now };
     }
 
     /// <summary>The price that, once the low has held, fires the buy-back signal: <see cref="RebuyRise"/> above the low.</summary>
@@ -903,6 +923,16 @@ public sealed partial class GuardService : IQuoteListener
 
         if (keep is not null)
         {
+            var settledAt = _time.GetUtcNow();
+            lock (_gate)
+            {
+                foreach (var (symbol, t) in _coins)
+                {
+                    Settle(t, keep.Value, settledAt);
+                    _trigger?.Set(symbol, ArmedStop(t, DropFraction, keep.Value, settledAt));
+                }
+            }
+
             await RecordAsync(Inv($"the share never sold set to {Percent(keep.Value)} (was {Percent(keepBefore)}) by {by}"),
                 new Dictionary<string, string>(StringComparer.Ordinal)
                 {

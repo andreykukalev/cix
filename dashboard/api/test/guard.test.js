@@ -92,7 +92,7 @@ test('a Watchdog setting can carry the share never sold, alone or with the fall'
   const keep = guardRequestDocument({ id: ID, keepPercent: '0', confirmLive: true }, NOW);
   assert.equal(keep.keepFraction, '0');
   assert.equal('dropFraction' in keep, false);
-  for (const keepPercent of [-1, 50.1, 12.25, 'half']) {
+  for (const keepPercent of [-1, 50.1, 12.25, 'half', ' ']) {
     assert.throws(() => guardRequestDocument({ id: ID, dropPercent: 8, keepPercent, confirmLive: true }, NOW), RequestError, String(keepPercent));
   }
   assert.equal(guardRequestItem({ id: ID, keepFraction: '0.3' }).keepFraction, 0.3);

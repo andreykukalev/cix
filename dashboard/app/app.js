@@ -359,7 +359,7 @@ function rebuyState(r, g) {
       days: Math.round(g.rebuyCalmSeconds / 86400), rise: fallPercent(g.rebuyRise, 0) }) });
   }
   if ((ms(r.calmUntil) ?? 0) > Date.now()) {
-    return el('span', { class: 'muted', text: t('Waiting: the low of {low} must hold until {until}; then a signal at {price} or higher', {
+    return el('span', { class: 'muted', text: t('Waiting: the low set {low} must hold until {until}; then a signal at {price} or higher', {
       low: whenText(r.lowAt), until: whenText(r.calmUntil), price: amount(r.signalPrice) }) });
   }
   return el('span', { class: 'muted', text: t('The low has held; a signal once the price reaches {price}', { price: amount(r.signalPrice) }) });
@@ -385,7 +385,7 @@ function renderGuard(view) {
     'Never sells {keep} of each coin. Of the rest, half sells once the price has stayed {drop} below the highest price since your last buy for {confirm} min, and the other half at {second}, no sooner than {gap} min after the first. It never buys and never touches your orders.',
     { keep: fallPercent(g.keepFraction), drop: fallPercent(g.dropFraction), second: fallPercent(g.dropFraction * g.secondStopFactor), confirm, gap });
   document.getElementById('guard-meta').textContent = [
-    g.setAt ? t('fall set {ago}', { ago: ago(g.setAt) }) : t('fall as configured'),
+    g.setAt ? t('settings changed {ago}', { ago: ago(g.setAt) }) : t('settings as configured'),
     g.refreshedAt ? t('balances checked {ago}', { ago: ago(g.refreshedAt) }) : null,
   ].filter(Boolean).join(' · ');
   const problems = [

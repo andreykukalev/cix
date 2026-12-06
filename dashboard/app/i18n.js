@@ -1246,8 +1246,8 @@
     'peak {peak}; half sells at {first}, the rest at {second}': 'пик {peak}; половина продаётся при {first}, остальное при {second}',
     "The engine doesn't report Watchdog: it may be stopped, or an older version.": 'Движок не сообщает о Watchdog: возможно, он остановлен или это старая версия.',
     'Nothing to show.': 'Показать нечего.',
-    'fall set {ago}': 'падение задано {ago}',
-    'fall as configured': 'падение по умолчанию',
+    'settings changed {ago}': 'настройки изменены {ago}',
+    'settings as configured': 'настройки по умолчанию',
     'balances checked {ago}': 'балансы проверены {ago}',
     'Not guarded now, no fresh price: {coins}.': 'Сейчас без защиты, нет свежей цены: {coins}.',
     "The engine isn't reporting: nothing is guarded while it is stopped.": 'Движок не отвечает: пока он остановлен, ничего не защищено.',
@@ -1285,7 +1285,7 @@
     'you bought at {price} after Watchdog sold {sold}': 'вы купили по {price} после того, как Watchdog продал {sold}',
     'Signal: the low has held {days} days and the price is {rise} above it; buying back what was sold is the backtested move':
       'Сигнал: минимум держится {days} дней и цена на {rise} выше него; по бэктесту пора выкупать проданное',
-    'Waiting: the low of {low} must hold until {until}; then a signal at {price} or higher': 'Ждём: минимум от {low} должен продержаться до {until}; потом сигнал при цене от {price}',
+    'Waiting: the low set {low} must hold until {until}; then a signal at {price} or higher': 'Ждём: минимум от {low} должен продержаться до {until}; потом сигнал при цене от {price}',
     'The low has held; a signal once the price reaches {price}': 'Минимум удержался; сигнал, когда цена дойдёт до {price}',
     'Nothing sold since your last buy: nothing to buy back.': 'С вашей последней покупки ничего не продано: выкупать нечего.',
     'Never sells {keep} of each coin. Of the rest, half sells once the price has stayed {drop} below the highest price since your last buy for {confirm} min, and the other half at {second}, no sooner than {gap} min after the first. It never buys and never touches your orders.':

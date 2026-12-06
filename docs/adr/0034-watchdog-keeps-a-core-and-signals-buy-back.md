@@ -36,4 +36,7 @@ The owner chose the buy-back signal and the core, and asked above all that Watch
 - In a crash Watchdog sells at most 35% of a position at once by default and keeps 30% whatever happens; a crash that recovers within the hour keeps 65%.
 - A crash that keeps falling past the second stop sells the rest an hour later, lower: the price of never selling everything at once.
 - The signal is a backtested rule, not advice about the future: in the worst tenth of years it lagged holding by 41% (BTC) and 67% (ETH).
-- A state saved before this ADR has no position: the guard counts the core from the stage's base, or what is held.
+- A state saved before this ADR has no position: the guard counts the core from the stage's base, or what is held. A coin saved at the first stage with more of its old half sold than the new half moves on to the second stop, and a coin saved at the second stage waits the gap from the restart.
+- When nothing worth selling (under 1 euro) is left of the first half but more than that is held above the core (a partial first sale that recovered, then a larger core or the owner's own sale), the coin moves on to the second stop, after the gap, rather than keep no stop.
+- A remainder above the core worth under 1 euro (rounding against the exchange's size step) arms no stop. An exit never sells more than the guard's quota, even when what stays held is below the exchange minimum.
+- A buy re-arms the coin and counts the core afresh from what is then held: a small top-up after a crash makes the core 30% of the new holding, not of the one before the crash.

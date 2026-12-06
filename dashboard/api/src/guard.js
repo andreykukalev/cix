@@ -27,7 +27,8 @@ function num(value) {
 
 /** A percentage from the page as tenths of a percent, or a RequestError: within min to max, to one decimal place. */
 function tenthsOf(value, name, min, max) {
-  const percent = typeof value === 'string' ? Number(value.trim()) : value;
+  const text = typeof value === 'string' ? value.trim() : null;
+  const percent = text === null ? value : text === '' ? NaN : Number(text);
   if (typeof percent !== 'number' || !Number.isFinite(percent)) throw new RequestError(`${name} must be a number.`);
   const tenths = Math.round(percent * 10);
   if (Math.abs(percent * 10 - tenths) > 1e-6) throw new RequestError(`${name} goes to one decimal place, like 7.5.`);
@@ -48,7 +49,7 @@ function guardRequestDocument(body, now) {
   const { id } = body;
   if (typeof id !== 'string' || !UUID.test(id)) throw new RequestError('id must be a UUID.');
   if (body.confirmLive !== true) throw new RequestError('Confirm that this changes real-money selling.');
-  if (!given(body.dropPercent) && !given(body.keepPercent)) throw new RequestError('dropPercent must be a number.');
+  if (!given(body.dropPercent) && !given(body.keepPercent)) throw new RequestError('Give dropPercent, keepPercent or both.');
   const at = new Date(now).toISOString();
   const doc = {
     id: id.toLowerCase(),
