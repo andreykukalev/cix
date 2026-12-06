@@ -22,6 +22,12 @@ public sealed class GuardOptions
     /// <summary>The longest confirmation the owner may set: a stop that waits longer protects little in a crash.</summary>
     public static readonly TimeSpan MaxConfirmFor = TimeSpan.FromMinutes(15);
 
+    /// <summary>The most of a position the owner may keep from the guard (ADR-0034): more leaves little to protect.</summary>
+    public const decimal MaxKeepFraction = 0.50m;
+
+    /// <summary>The longest wait between the two stops' sales: a longer one protects little in a crash.</summary>
+    public static readonly TimeSpan MaxStageGap = TimeSpan.FromHours(24);
+
     /// <summary>
     /// When true, the engine is the guard: it places no order but its stop-loss sells (the risk gate refuses everything else),
     /// runs no strategy, scan or agents, and sells a guarded coin the account holds in two halves as its price falls from
@@ -41,6 +47,27 @@ public sealed class GuardOptions
     /// </summary>
     public TimeSpan ConfirmFor { get; set; } = TimeSpan.FromMinutes(3);
 
+    /// <summary>
+    /// The share of each position the guard never sells (ADR-0034), until the owner sets one from the dashboard: counted from
+    /// what was held at the owner's last buy. With 0.3 the first stop sells 35% and the second 35%, and 30% stays.
+    /// </summary>
+    public decimal KeepFraction { get; set; } = 0.30m;
+
+    /// <summary>
+    /// How long after the first stop's sale the second may sell at the earliest (ADR-0034), so a fall through both stops never
+    /// sells both at once. In the 2017–2026 backtest an hour lost nothing and gained against selling at once.
+    /// </summary>
+    public TimeSpan StageGap { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// The buy-back signal (ADR-0034) waits this long without a new low after the guard's sale. 10–14 days held up in the
+    /// backtest; 7 or 21 did much worse on BTC.
+    /// </summary>
+    public TimeSpan RebuyCalm { get; set; } = TimeSpan.FromDays(14);
+
+    /// <summary>And the price must be this much above that low.</summary>
+    public decimal RebuyRise { get; set; } = 0.05m;
+
     public static readonly IReadOnlyList<string> DefaultSymbols = ["BTC-EUR", "ETH-EUR"];
 
     /// <summary>The guarded pairs, normalised (<c>BTC-EUR</c>).</summary>
@@ -53,11 +80,21 @@ public sealed class GuardOptions
             throw new InvalidOperationException($"Guard:DropFraction must be between {MinDropFraction} and {MaxDropFraction}.");
         if (ConfirmFor < TimeSpan.Zero || ConfirmFor > MaxConfirmFor)
             throw new InvalidOperationException($"Guard:ConfirmFor must be between 0 and {MaxConfirmFor}.");
+        if (!IsValidKeep(KeepFraction))
+            throw new InvalidOperationException($"Guard:KeepFraction must be between 0 and {MaxKeepFraction}.");
+        if (StageGap < TimeSpan.Zero || StageGap > MaxStageGap)
+            throw new InvalidOperationException($"Guard:StageGap must be between 0 and {MaxStageGap}.");
+        if (RebuyCalm < TimeSpan.Zero || RebuyCalm > TimeSpan.FromDays(60))
+            throw new InvalidOperationException("Guard:RebuyCalm must be between 0 and 60 days.");
+        if (RebuyRise is < 0m or > 0.5m)
+            throw new InvalidOperationException("Guard:RebuyRise must be between 0 and 0.5.");
         if (GuardedSymbols.Any(s => s.Split('-') is not [{ Length: > 0 }, { Length: > 0 }]))
             throw new InvalidOperationException("Guard:Symbols must be pairs like BTC-EUR.");
     }
 
     public static bool IsValidDrop(decimal fraction) => fraction is >= MinDropFraction and <= MaxDropFraction;
+
+    public static bool IsValidKeep(decimal fraction) => fraction is >= 0m and <= MaxKeepFraction;
 }
 
 /// <summary>A guarded coin as the dashboard shows it.</summary>
@@ -66,6 +103,9 @@ public sealed class GuardOptions
 /// <param name="BelowSince">Since when the mid has been at or below <paramref name="Stop"/>, while it waits for confirmation.</param>
 /// <param name="Armed">Whether the stop is confirmed and handed to the protection, which sells on a fresh book.</param>
 /// <param name="Mid">The last fresh mid the guard saw, if any.</param>
+/// <param name="Kept">What the guard never sells of this coin: the owner's kept share of their position (ADR-0034).</param>
+/// <param name="RestNotBefore">At stage 1, the earliest the rest may sell: <see cref="GuardOptions.StageGap"/> after the first
+/// stop's sale.</param>
 public sealed record GuardCoinView(
     string Symbol,
     decimal Held,
@@ -78,7 +118,28 @@ public sealed record GuardCoinView(
     decimal SecondStop,
     DateTimeOffset? BelowSince,
     bool Armed,
-    decimal? Mid = null);
+    decimal? Mid = null,
+    decimal Kept = 0m,
+    DateTimeOffset? RestNotBefore = null);
+
+/// <summary>
+/// A coin the guard sold some of since the owner last bought it, as the dashboard shows it (ADR-0034): the low since the
+/// sale, and when buying back is the backtested move.
+/// </summary>
+/// <param name="CalmUntil">When the low will have held for <see cref="GuardOptions.RebuyCalm"/>, if no new one comes.</param>
+/// <param name="SignalPrice">The price at or above which the signal fires once <paramref name="CalmUntil"/> has passed.</param>
+/// <param name="Signal">Whether the signal is on: the low has held, and the price is at or above <paramref name="SignalPrice"/>.</param>
+public sealed record GuardRebuyView(
+    string Symbol,
+    decimal Sold,
+    DateTimeOffset SoldAt,
+    decimal Low,
+    DateTimeOffset LowAt,
+    DateTimeOffset CalmUntil,
+    decimal SignalPrice,
+    bool Signal,
+    DateTimeOffset? SignalAt,
+    decimal? Mid);
 
 /// <summary>
 /// The guard's stops (ADR-0033). For each guarded coin the account holds, the peak is the highest confirmed mid since the
@@ -134,6 +195,9 @@ public sealed partial class GuardService : IQuoteListener
     private long _savedVersion; // under _saveGate
     private readonly Dictionary<string, Tracked> _coins = new(StringComparer.Ordinal);
 
+    /// <summary>The coins the guard sold some of since the owner last bought them, with the low since (ADR-0034).</summary>
+    private readonly Dictionary<string, GuardRebuy> _rebuy = new(StringComparer.Ordinal);
+
     /// <summary>The last two fresh mids of each guarded pair, armed or not, for the price a coin is armed at.</summary>
     private readonly Dictionary<string, (Mid? Previous, Mid Last)> _recent = new(StringComparer.Ordinal);
 
@@ -141,6 +205,9 @@ public sealed partial class GuardService : IQuoteListener
     private bool _leftoversCancelled;
 
     private readonly record struct Mid(decimal Value, DateTimeOffset AsOf);
+
+    /// <summary>What is saved: the coins and the buy-back lows, numbered so an older snapshot is never saved over a newer one.</summary>
+    private sealed record Snap(Dictionary<string, GuardCoin> Coins, Dictionary<string, GuardRebuy> Rebuy, long Version);
 
     /// <summary>A coin in memory: what is saved, and what only matters while the engine runs.</summary>
     private sealed class Tracked(GuardCoin coin)
@@ -196,7 +263,21 @@ public sealed partial class GuardService : IQuoteListener
         foreach (var (symbol, coin) in store.Current.Guard?.Coins ?? new Dictionary<string, GuardCoin>())
         {
             if (_symbols.Contains(symbol) && coin.Held >= 0 && coin.Peak > 0)
-                _coins[symbol] = new Tracked(coin with { Stage = Math.Clamp(coin.Stage, 0, 1), StageBase = coin.StageBase > 0 ? coin.StageBase : coin.Held });
+            {
+                var stageBase = coin.StageBase > 0 ? coin.StageBase : coin.Held;
+                _coins[symbol] = new Tracked(coin with
+                {
+                    Stage = Math.Clamp(coin.Stage, 0, 1),
+                    StageBase = stageBase,
+                    Position = coin.Position > 0 ? coin.Position : Math.Max(stageBase, coin.Held), // saved before ADR-0034
+                });
+            }
+        }
+
+        foreach (var (symbol, rebuy) in store.Current.Guard?.Rebuy ?? new Dictionary<string, GuardRebuy>())
+        {
+            if (_symbols.Contains(symbol) && rebuy.Sold > 0 && rebuy.Low > 0)
+                _rebuy[symbol] = rebuy;
         }
     }
 
@@ -212,6 +293,40 @@ public sealed partial class GuardService : IQuoteListener
     /// </summary>
     public decimal DropFraction => _store.Current.Guard?.DropFraction is { } set && GuardOptions.IsValidDrop(set) ? set : _options.DropFraction;
 
+    /// <summary>
+    /// The share of each position the guard never sells now (ADR-0034): the owner's setting, or the configured default when
+    /// there is none or the saved one is out of range.
+    /// </summary>
+    public decimal KeepFraction => _store.Current.Guard?.KeepFraction is { } set && GuardOptions.IsValidKeep(set) ? set : _options.KeepFraction;
+
+    /// <summary>How long after the first stop's sale the rest may sell at the earliest.</summary>
+    public TimeSpan StageGap => _options.StageGap;
+
+    /// <summary>How long the low must hold after a sale before the buy-back signal.</summary>
+    public TimeSpan RebuyCalm => _options.RebuyCalm;
+
+    /// <summary>How far above the low the price must be for the buy-back signal.</summary>
+    public decimal RebuyRise => _options.RebuyRise;
+
+    /// <summary>The coins the guard sold some of since the owner last bought them, with the buy-back signal's state.</summary>
+    public IReadOnlyList<GuardRebuyView> Rebuy
+    {
+        get
+        {
+            var now = _time.GetUtcNow();
+            lock (_gate)
+            {
+                return _rebuy.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r =>
+                {
+                    var (calmUntil, price) = (r.Value.LowAt + _options.RebuyCalm, SignalPrice(r.Value.Low));
+                    var mid = ConfirmedMid(r.Key, now);
+                    return new GuardRebuyView(r.Key, r.Value.Sold, r.Value.SoldAt, r.Value.Low, r.Value.LowAt, calmUntil, price,
+                        r.Value.SignalAt is not null || (now >= calmUntil && mid >= price), r.Value.SignalAt, mid);
+                }).ToList();
+            }
+        }
+    }
+
     /// <summary>When the dashboard request behind the fall now in force was made; null when none set it.</summary>
     public DateTimeOffset? DropRequestedAt => _store.Current.Guard?.RequestedAt;
 
@@ -221,6 +336,7 @@ public sealed partial class GuardService : IQuoteListener
         get
         {
             var drop = DropFraction;
+            var keep = KeepFraction;
             var now = _time.GetUtcNow();
             lock (_gate)
             {
@@ -228,8 +344,8 @@ public sealed partial class GuardService : IQuoteListener
                 {
                     var (stop, since) = NextStop(c.Value, drop);
                     return new GuardCoinView(c.Key, c.Value.Coin.Held, c.Value.Coin.Peak, c.Value.Coin.PeakAt, c.Value.Coin.ArmedAt, c.Value.Coin.Stage, stop,
-                        FirstStop(c.Value.Coin.Peak, drop), SecondStop(c.Value.Coin.Peak, drop), since, ArmedStop(c.Value, drop, now) is not null,
-                        c.Value.Last?.Value);
+                        FirstStop(c.Value.Coin.Peak, drop), SecondStop(c.Value.Coin.Peak, drop), since, ArmedStop(c.Value, drop, keep, now) is not null,
+                        c.Value.Last?.Value, Kept(c.Value.Coin, keep), RestNotBefore(c.Value.Coin));
                 }).ToList();
             }
         }
@@ -262,13 +378,25 @@ public sealed partial class GuardService : IQuoteListener
             return;
 
         var drop = DropFraction;
+        var keep = KeepFraction;
         var mid = new Mid(quote.Mid, quote.AsOf);
         lock (_gate)
         {
             if (!_recent.TryGetValue(symbol, out var recent))
+            {
                 _recent[symbol] = (null, mid);
+            }
             else if (mid.AsOf > recent.Last.AsOf)
+            {
                 _recent[symbol] = (recent.Last, mid);
+                // After a sale, the low since: two fresh mids in a row below it, at the higher of them, so one wick doesn't
+                // count. A new low restarts the wait for the buy-back signal.
+                if (_rebuy.TryGetValue(symbol, out var rebuy) && mid.AsOf - recent.Last.AsOf <= _maxQuoteAge
+                    && Math.Max(recent.Last.Value, mid.Value) is var low && low < rebuy.Low)
+                {
+                    _rebuy[symbol] = rebuy with { Low = low, LowAt = mid.AsOf, SignalAt = null };
+                }
+            }
 
             if (!_coins.TryGetValue(symbol, out var t) || quote.AsOf < t.Coin.ArmedAt)
                 return;
@@ -285,14 +413,14 @@ public sealed partial class GuardService : IQuoteListener
                 {
                     t.Coin = t.Coin with { Peak = confirmed, PeakAt = quote.AsOf };
                     if (!t.Exiting && (t.Coin.Stage != 0 || t.Coin.SoldInStage != 0))
-                        t.Coin = t.Coin with { Stage = 0, StageBase = t.Coin.Held, SoldInStage = 0m }; // a new high: half first again
+                        t.Coin = t.Coin with { Stage = 0, StageBase = t.Coin.Held, SoldInStage = 0m, StageAt = null }; // a new high: half first again
                 }
             }
 
             t.Last = mid;
             t.FirstBelowSince = Follow(t.FirstBelowSince, mid, contiguous ? previous : null, FirstStop(t.Coin.Peak, drop));
             t.SecondBelowSince = Follow(t.SecondBelowSince, mid, contiguous ? previous : null, SecondStop(t.Coin.Peak, drop));
-            _trigger?.Set(symbol, ArmedStop(t, drop, now));
+            _trigger?.Set(symbol, ArmedStop(t, drop, keep, now));
         }
     }
 
@@ -321,28 +449,44 @@ public sealed partial class GuardService : IQuoteListener
     public decimal? MaxSell(string symbol, decimal heldNow, decimal stop)
     {
         var drop = DropFraction;
+        var keep = KeepFraction;
         var now = _time.GetUtcNow();
         lock (_gate)
         {
-            if (!_coins.TryGetValue(MarketDataPoller.NormaliseSymbol(symbol), out var t) || ArmedStop(t, drop, now) != stop)
+            if (!_coins.TryGetValue(MarketDataPoller.NormaliseSymbol(symbol), out var t) || ArmedStop(t, drop, keep, now) != stop)
                 return null;
             t.Exiting = true;
-            return Quota(t.Coin, Math.Max(0m, heldNow));
+            return Quota(t.Coin, Math.Max(0m, heldNow), keep);
         }
     }
 
     /// <summary>What an exit of <paramref name="symbol"/> could sell now, given <paramref name="heldNow"/>; null when not held.</summary>
     public decimal? Share(string symbol, decimal heldNow)
     {
+        var keep = KeepFraction;
         lock (_gate)
-            return _coins.TryGetValue(MarketDataPoller.NormaliseSymbol(symbol), out var t) ? Quota(t.Coin, Math.Max(0m, heldNow)) : null;
+            return _coins.TryGetValue(MarketDataPoller.NormaliseSymbol(symbol), out var t) ? Quota(t.Coin, Math.Max(0m, heldNow), keep) : null;
     }
 
-    /// <summary>What the next exit may sell: the rest of the first half at stage 0, all of it at stage 1.</summary>
-    private static decimal Quota(GuardCoin c, decimal heldNow)
+    /// <summary>What the guard never sells of a coin: <paramref name="keep"/> of the owner's position (ADR-0034).</summary>
+    private static decimal Kept(GuardCoin c, decimal keep) => Math.Round(c.Position * keep, 8, MidpointRounding.AwayFromZero);
+
+    /// <summary>At stage 1, the earliest the rest may sell; null at stage 0, or when the stage's start isn't known.</summary>
+    private DateTimeOffset? RestNotBefore(GuardCoin c) => c.Stage == 1 && c.StageAt is { } at ? at + _options.StageGap : null;
+
+    /// <summary>
+    /// What the next exit may sell, never the kept share (ADR-0034): at stage 0 what is left of half of what may be sold, at
+    /// stage 1 all that may be sold.
+    /// </summary>
+    private static decimal Quota(GuardCoin c, decimal heldNow, decimal keep)
     {
         var held = Math.Min(c.Held, heldNow);
-        return c.Stage == 0 ? Math.Max(0m, Math.Min(c.StageBase, held + c.SoldInStage) / 2 - c.SoldInStage) : held;
+        var kept = Kept(c, keep);
+        var sellable = Math.Max(0m, held - kept);
+        if (c.Stage != 0)
+            return sellable;
+        var half = Math.Max(0m, Math.Min(c.StageBase, held + c.SoldInStage) - kept) / 2;
+        return Math.Max(0m, Math.Min(half - c.SoldInStage, sellable));
     }
 
     /// <summary>
@@ -355,8 +499,9 @@ public sealed partial class GuardService : IQuoteListener
         symbol = MarketDataPoller.NormaliseSymbol(symbol);
         var now = _time.GetUtcNow();
         var drop = DropFraction;
+        var keep = KeepFraction;
         string? summary = null;
-        (Dictionary<string, GuardCoin> Coins, long Version)? save = null;
+        Snap? save = null;
         lock (_gate)
         {
             if (!_coins.TryGetValue(symbol, out var t))
@@ -369,16 +514,23 @@ public sealed partial class GuardService : IQuoteListener
                 // Every sale within the grace counts: a read from before two quick sales isn't a buy either.
                 t.LastSold = (t.LastSoldAt is { } before && now - before <= AfterSaleGrace ? t.LastSold : 0m) + sold;
                 t.LastSoldAt = now;
+
+                // The buy-back signal follows the low from here; a later sale adds to what was sold since the owner's buy.
+                var price = t.Last?.Value ?? t.Coin.Peak;
+                _rebuy[symbol] = _rebuy.TryGetValue(symbol, out var was)
+                    ? was with { Sold = was.Sold + sold, Low = Math.Min(was.Low, price), LowAt = price < was.Low ? now : was.LowAt, SignalAt = price < was.Low ? null : was.SignalAt }
+                    : new GuardRebuy(sold, now, price, now);
             }
 
-            // The first half is done once its exit is (its share sold, or nothing left), or nothing of the share is left.
-            if (t.Coin.Stage == 0 && (outcome == ExitOutcome.Exited || (sold > 0 && Quota(t.Coin, t.Coin.Held) <= 0)))
+            // The first half is done once its exit is (its share sold, or nothing left), or nothing of the share is left. The
+            // rest waits the stage gap from here, so a fall through both stops never sells both at once.
+            if (t.Coin.Stage == 0 && (outcome == ExitOutcome.Exited || (sold > 0 && Quota(t.Coin, t.Coin.Held, keep) <= 0)))
             {
-                t.Coin = t.Coin with { Stage = 1, SoldInStage = 0m };
-                summary = Inv($"{symbol}: the first stop's exit is done (sold {sold}); the rest sells at {SecondStop(t.Coin.Peak, drop)}");
+                t.Coin = t.Coin with { Stage = 1, SoldInStage = 0m, StageAt = now };
+                summary = Inv($"{symbol}: the first stop's exit is done (sold {sold}); the rest sells at {SecondStop(t.Coin.Peak, drop)}, not before {now + _options.StageGap:u}");
             }
 
-            _trigger?.Set(symbol, ArmedStop(t, drop, now));
+            _trigger?.Set(symbol, ArmedStop(t, drop, keep, now));
             if (sold > 0 || summary is not null)
                 save = Snapshot();
         }
@@ -412,10 +564,11 @@ public sealed partial class GuardService : IQuoteListener
 
         var now = _time.GetUtcNow();
         var drop = DropFraction;
+        var keep = KeepFraction;
         var stops = new Dictionary<string, decimal>(StringComparer.Ordinal);
         var waiting = new List<string>();
         var events = new List<(string Summary, Dictionary<string, string> Data)>();
-        (Dictionary<string, GuardCoin> Coins, long Version) snapshot;
+        Snap snapshot;
         lock (_gate)
         {
             foreach (var symbol in _options.GuardedSymbols)
@@ -496,7 +649,9 @@ public sealed partial class GuardService : IQuoteListener
                     // The owner sold some by hand, or one read was wrong: believed only once reads in a row show it.
                     if (++t.LowReads >= ReadsToBelieve)
                     {
-                        t.Coin = t.Coin with { Held = held };
+                        // The owner's own sale shrinks the position the kept share is counted from, in proportion.
+                        var position = t.Coin.Held > 0 ? Math.Round(t.Coin.Position * held / t.Coin.Held, 8, MidpointRounding.AwayFromZero) : held;
+                        t.Coin = t.Coin with { Held = held, Position = position };
                         t.LowReads = 0;
                     }
                 }
@@ -510,12 +665,26 @@ public sealed partial class GuardService : IQuoteListener
                 Keep(symbol, t);
             }
 
+            // The buy-back signal: the low since the guard's sale has held for the calm, and the price is the rise above it.
+            foreach (var (symbol, rebuy) in _rebuy.ToList())
+            {
+                if (rebuy.SignalAt is not null || now - rebuy.LowAt < _options.RebuyCalm || ConfirmedMid(symbol, now) is not { } at || at < SignalPrice(rebuy.Low))
+                    continue;
+                _rebuy[symbol] = rebuy with { SignalAt = now };
+                events.Add((Inv($"{symbol}: the low {rebuy.Low} has held since {rebuy.LowAt:u} and the price is {at}: buying back the {rebuy.Sold} sold is the backtested move (the guard never buys)"),
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["symbol"] = symbol, ["event"] = "rebuy-signal", ["sold"] = Inv($"{rebuy.Sold}"), ["low"] = Inv($"{rebuy.Low}"),
+                        ["lowAt"] = rebuy.LowAt.ToString("O", CultureInfo.InvariantCulture), ["price"] = Inv($"{at}"),
+                        ["signalPrice"] = Inv($"{SignalPrice(rebuy.Low)}"),
+                    }));
+            }
+
             snapshot = Snapshot();
         }
 
-        var (coins, _) = snapshot;
-        var before = _store.Current.Guard?.Coins;
-        if (!(coins.Count == (before?.Count ?? 0) && coins.All(c => before!.TryGetValue(c.Key, out var was) && was == c.Value)))
+        var before = _store.Current.Guard;
+        if (!(Same(snapshot.Coins, before?.Coins) && Same(snapshot.Rebuy, before?.Rebuy)))
             Save(snapshot);
 
         RefreshedAt = now;
@@ -528,7 +697,7 @@ public sealed partial class GuardService : IQuoteListener
 
         void Keep(string symbol, Tracked t)
         {
-            var stop = ArmedStop(t, drop, now);
+            var stop = ArmedStop(t, drop, keep, now);
             _trigger?.Set(symbol, stop);
             if (stop is { } s)
                 stops[symbol] = s;
@@ -536,8 +705,16 @@ public sealed partial class GuardService : IQuoteListener
 
         void Arm(string symbol, decimal held, decimal at, Tracked? was)
         {
-            _coins[symbol] = new Tracked(new GuardCoin(held, at, now, now, 0, held, 0m));
+            _coins[symbol] = new Tracked(new GuardCoin(held, at, now, now, 0, held, 0m, Position: held));
             _trigger?.Set(symbol, null); // armed at the price of the moment: nothing to sell yet
+            if (_rebuy.Remove(symbol, out var rebuy))
+            {
+                events.Add((Inv($"{symbol}: bought at {at} after the guard sold {rebuy.Sold}; the buy-back signal is done"),
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["symbol"] = symbol, ["event"] = "rebuy-done", ["sold"] = Inv($"{rebuy.Sold}"), ["low"] = Inv($"{rebuy.Low}"), ["price"] = Inv($"{at}"),
+                    }));
+            }
             events.Add((Inv($"{symbol}: {(was is null ? "armed" : "re-armed after a buy")} at {at}, half sells at {FirstStop(at, drop)} and the rest at {SecondStop(at, drop)}"),
                 Data(symbol, was is null ? "armed" : "re-armed", held, at, was?.Coin.Held, drop)));
         }
@@ -563,33 +740,44 @@ public sealed partial class GuardService : IQuoteListener
     private static (decimal Stop, DateTimeOffset? Since) NextStop(Tracked t, decimal drop) =>
         t.Coin.Stage == 0 ? (FirstStop(t.Coin.Peak, drop), t.FirstBelowSince) : (SecondStop(t.Coin.Peak, drop), t.SecondBelowSince);
 
-    /// <summary>The coin's next stop once the mid has stayed at or below it for the confirmation and still is; null before.</summary>
-    private decimal? ArmedStop(Tracked t, decimal drop, DateTimeOffset now)
+    /// <summary>
+    /// The coin's next stop once the mid has stayed at or below it for the confirmation and still is; null before, when
+    /// nothing but the kept share is left to sell, and at stage 1 until the stage gap has passed since the first sale.
+    /// </summary>
+    private decimal? ArmedStop(Tracked t, decimal drop, decimal keep, DateTimeOffset now)
     {
-        if (t.Unpriced || t.Coin.Held <= 0 || t.Last is not { } last)
+        if (t.Unpriced || t.Coin.Held <= 0 || t.Last is not { } last || Quota(t.Coin, t.Coin.Held, keep) <= 0)
             return null; // nothing to sell, or no price to sell it at
+        if (RestNotBefore(t.Coin) is { } notBefore && now < notBefore)
+            return null; // the rest never sells at once with the first half
         var (stop, since) = NextStop(t, drop);
         return since is { } s && now - s >= _options.ConfirmFor && last.Value <= stop ? stop : null;
     }
 
-    /// <summary>The coins now, numbered so an older snapshot is never saved over a newer one. Called under the gate.</summary>
-    private (Dictionary<string, GuardCoin> Coins, long Version) Snapshot() =>
-        (_coins.ToDictionary(c => c.Key, c => c.Value.Coin, StringComparer.Ordinal), ++_snapshots);
+    /// <summary>The price that, once the low has held, fires the buy-back signal: <see cref="RebuyRise"/> above the low.</summary>
+    private decimal SignalPrice(decimal low) => Math.Round(low * (1 + _options.RebuyRise), 8, MidpointRounding.AwayFromZero);
+
+    private static bool Same<T>(Dictionary<string, T> now, IReadOnlyDictionary<string, T>? saved) where T : class =>
+        now.Count == (saved?.Count ?? 0) && now.All(c => saved!.TryGetValue(c.Key, out var was) && Equals(was, c.Value));
+
+    /// <summary>The coins and buy-back lows now. Called under the gate.</summary>
+    private Snap Snapshot() =>
+        new(_coins.ToDictionary(c => c.Key, c => c.Value.Coin, StringComparer.Ordinal), new Dictionary<string, GuardRebuy>(_rebuy, StringComparer.Ordinal), ++_snapshots);
 
     /// <summary>
     /// Saves the coins with the engine state, best-effort: they stay in memory, and the next refresh saves them again. A
     /// snapshot older than one already saved is dropped: a refresh's must not undo a sale's.
     /// </summary>
-    private void Save((Dictionary<string, GuardCoin> Coins, long Version) snapshot)
+    private void Save(Snap snapshot)
     {
-        var coins = snapshot.Coins;
+        var (coins, rebuy) = (snapshot.Coins, snapshot.Rebuy);
         try
         {
             lock (_saveGate)
             {
                 if (snapshot.Version <= _savedVersion)
                     return;
-                _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { Coins = coins.Count == 0 ? null : coins } });
+                _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { Coins = coins.Count == 0 ? null : coins, Rebuy = rebuy.Count == 0 ? null : rebuy } });
                 _savedVersion = snapshot.Version;
             }
         }
@@ -664,36 +852,65 @@ public sealed partial class GuardService : IQuoteListener
     /// <exception cref="ArgumentOutOfRangeException">The fall is outside <see cref="GuardOptions.MinDropFraction"/> to
     /// <see cref="GuardOptions.MaxDropFraction"/>.</exception>
     /// <exception cref="IOException">The engine state couldn't be saved; nothing changed.</exception>
-    public async Task<decimal> SetDropAsync(decimal fraction, string by, DateTimeOffset? requestedAt = null)
+    public async Task<decimal> SetDropAsync(decimal fraction, string by, DateTimeOffset? requestedAt = null) =>
+        (await SetAsync(fraction, null, by, requestedAt).ConfigureAwait(false)).DropBefore;
+
+    /// <summary>
+    /// Sets the fall that sells the first half and the share of each position the guard never sells (ADR-0034), either or
+    /// both, as the owner asked from the dashboard: saved with the engine state at once, journaled (<c>drop-set</c>,
+    /// <c>keep-set</c>), applied from the next quote. Returns the values they replaced.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">A value is out of range, or neither is given.</exception>
+    /// <exception cref="IOException">The engine state couldn't be saved; nothing changed.</exception>
+    public async Task<(decimal DropBefore, decimal KeepBefore)> SetAsync(decimal? drop, decimal? keep, string by, DateTimeOffset? requestedAt = null)
     {
-        if (!GuardOptions.IsValidDrop(fraction))
-            throw new ArgumentOutOfRangeException(nameof(fraction), fraction, "The fall must be between 2% and 20%.");
-        var before = DropFraction;
+        if (drop is null && keep is null)
+            throw new ArgumentOutOfRangeException(nameof(drop), "Nothing to set.");
+        if (drop is { } d && !GuardOptions.IsValidDrop(d))
+            throw new ArgumentOutOfRangeException(nameof(drop), drop, "The fall must be between 2% and 20%.");
+        if (keep is { } k && !GuardOptions.IsValidKeep(k))
+            throw new ArgumentOutOfRangeException(nameof(keep), keep, "The kept share must be between 0% and 50%.");
+        var (dropBefore, keepBefore) = (DropFraction, KeepFraction);
         var now = _time.GetUtcNow();
         lock (_saveGate)
-            _store.Update(s => s with { Guard = (s.Guard ?? new GuardState()) with { DropFraction = fraction, SetBy = by, SetAt = now, RequestedAt = requestedAt } });
-
-        // New stops: the time below the old ones doesn't count toward them, so each confirmation starts again from the next
-        // quote, and no stop stays armed at its old level meanwhile.
-        lock (_gate)
         {
-            foreach (var (symbol, t) in _coins)
+            _store.Update(s =>
             {
-                t.FirstBelowSince = t.SecondBelowSince = null;
-                _trigger?.Set(symbol, null);
-            }
+                var g = s.Guard ?? new GuardState();
+                return s with { Guard = g with { DropFraction = drop ?? g.DropFraction, KeepFraction = keep ?? g.KeepFraction, SetBy = by, SetAt = now, RequestedAt = requestedAt } };
+            });
         }
 
-        var data = new Dictionary<string, string>(StringComparer.Ordinal)
+        // New stops: the time below the old ones doesn't count toward them, so each confirmation starts again from the next
+        // quote, and no stop stays armed at its old level meanwhile. A new kept share changes only how much an exit sells.
+        if (drop is not null)
         {
-            ["event"] = "drop-set",
-            ["dropFraction"] = Inv($"{fraction}"),
-            ["dropBefore"] = Inv($"{before}"),
-            ["setBy"] = by,
-        };
-        await RecordAsync(Inv($"the fall that sells set to {Percent(fraction)} (was {Percent(before)}) by {by}; the rest sells at {Percent(fraction * GuardOptions.SecondStopFactor)}"), data)
-            .ConfigureAwait(false);
-        return before;
+            lock (_gate)
+            {
+                foreach (var (symbol, t) in _coins)
+                {
+                    t.FirstBelowSince = t.SecondBelowSince = null;
+                    _trigger?.Set(symbol, null);
+                }
+            }
+
+            await RecordAsync(Inv($"the fall that sells set to {Percent(drop.Value)} (was {Percent(dropBefore)}) by {by}; the rest sells at {Percent(drop.Value * GuardOptions.SecondStopFactor)}"),
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["event"] = "drop-set", ["dropFraction"] = Inv($"{drop.Value}"), ["dropBefore"] = Inv($"{dropBefore}"), ["setBy"] = by,
+                }).ConfigureAwait(false);
+        }
+
+        if (keep is not null)
+        {
+            await RecordAsync(Inv($"the share never sold set to {Percent(keep.Value)} (was {Percent(keepBefore)}) by {by}"),
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["event"] = "keep-set", ["keepFraction"] = Inv($"{keep.Value}"), ["keepBefore"] = Inv($"{keepBefore}"), ["setBy"] = by,
+                }).ConfigureAwait(false);
+        }
+
+        return (dropBefore, keepBefore);
     }
 
     private static string Inv(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);

@@ -70,9 +70,12 @@
         <p id="guard-alert" class="banner bad" role="alert" hidden></p>
         <form id="guard-form" class="inline-form" hidden>
           <label class="field">Fall from the peak that sells half, % <input type="number" id="guard-drop" min="2" max="20" step="0.1" inputmode="decimal" required></label>
+          <label class="field">Kept, never sold, % <input type="number" id="guard-keep" min="0" max="50" step="1" inputmode="decimal" required></label>
           <button type="submit" class="primary" id="guard-save">Save…</button>
         </form>
-        <table id="guard-coins"><thead><tr><th>Coin</th><th class="num">Held</th><th class="num">Price</th><th class="num">Peak</th><th class="num">Half sells at</th><th class="num">The rest sells at</th><th>Sells next</th><th class="why">State</th></tr></thead><tbody></tbody></table>
+        <table id="guard-coins"><thead><tr><th>Coin</th><th class="num">Held</th><th class="num">Price</th><th class="num">Peak</th><th class="num">Half sells at</th><th class="num">The rest sells at</th><th class="num">Never sold</th><th>Sells next</th><th class="why">State</th></tr></thead><tbody></tbody></table>
+        <h3>Buy back <span class="muted small">(a hint after Watchdog's sales: it never buys)</span></h3>
+        <table id="guard-rebuy"><thead><tr><th>Coin</th><th class="num">Sold</th><th class="num">Low since the sale</th><th class="num">Signal at</th><th class="why">State</th></tr></thead><tbody></tbody></table>
         <h3>Sales and changes <span class="muted small">(last 48 hours)</span></h3>
         <table id="guard-events"><thead><tr><th>Time</th><th>Coin</th><th>Event</th><th class="why">What happened</th></tr></thead><tbody></tbody></table>
       </section>
@@ -289,7 +292,7 @@
   </dialog>
 
   <footer class="muted small">
-    Private to the owner: every page and API answer needs your Microsoft sign-in. The one change sent from the Crypto tab is the fall that makes Watchdog sell: it goes to the engine (real money) after you confirm, and the engine checks it.
+    Private to the owner: every page and API answer needs your Microsoft sign-in. The one change sent from the Crypto tab is when Watchdog sells and what it keeps: it goes to the engine (real money) after you confirm, and the engine checks it.
   </footer>
 </body>
 </html>

@@ -65,6 +65,17 @@ function when(iso) {
   return el('time', { datetime: d.toISOString(), title: `${d.toISOString()} (${ago(iso)})`, text });
 }
 
+/** A time as text, for inside a sentence: the time alone today, the date and time on another day. */
+function whenText(iso) {
+  const at = ms(iso);
+  if (at === null) return '–';
+  const d = new Date(at);
+  const opts = { hour: '2-digit', minute: '2-digit' };
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString(I.locale(), opts)
+    : d.toLocaleString(I.locale(), { day: 'numeric', month: 'short', ...opts });
+}
+
 function shortId(id) {
   if (!id) return el('span', { class: 'muted', text: '–' });
   const isGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^[0-9a-f]{32}$/i.test(id); // readable ids show in full
@@ -298,7 +309,7 @@ function fallPercent(fraction, digits = 1) {
 
 const GUARD_EVENTS = {
   sale: 'Sale', armed: 'Armed', 're-armed': 'Re-armed after a buy', disarmed: 'No longer held', 'drop-set': 'Fall changed',
-  'leftovers-cancelled': 'Old orders cancelled',
+  'leftovers-cancelled': 'Old orders cancelled', 'keep-set': 'Kept share changed', 'rebuy-signal': 'Buy-back signal', 'rebuy-done': 'Bought back',
 };
 const SALE_OUTCOMES = {
   exited: 'done', recovered: 'the price came back above the stop', notconfirmed: 'not confirmed: the price was back above the stop',
@@ -312,6 +323,9 @@ function coinState(c, g) {
   if (blocked) return el('span', { class: 'badge bad', text: t('Sale blocked: {problem}', { problem: blocked.problem ?? '–' }) });
   if (c.stop === null || c.mid === null) return el('span', { class: 'muted', text: t('Waiting for a price') });
   if (c.armed) return el('span', { class: 'badge bad', text: t('Stop reached: sells at the next order book check') });
+  if (c.stage === 1 && c.restNotBefore && (ms(c.restNotBefore) ?? 0) > Date.now()) {
+    return el('span', { class: 'badge warn', text: t('Half sold; the rest may sell from {time}, if the price is still below its stop', { time: whenText(c.restNotBefore) }) });
+  }
   if (c.belowSince && g.confirmForSeconds > 0) {
     return el('span', { class: 'badge warn', text: t('Below the stop for {time}; sells once that reaches {confirm} min', { time: since(c.belowSince), confirm: Math.round(g.confirmForSeconds / 60) }) });
   }
@@ -327,10 +341,28 @@ function guardEventText(e) {
       : outcome;
   }
   if (e.kind === 'drop-set') return t('from {before} to {after}', { before: fallPercent(e.dropBefore), after: fallPercent(e.dropFraction) });
+  if (e.kind === 'keep-set') return t('from {before} to {after}', { before: fallPercent(e.keepBefore), after: fallPercent(e.keepFraction) });
+  if (e.kind === 'rebuy-signal') {
+    return t('the low {low} held and the price is {price}: buying back the {sold} sold is the backtested move', { low: amount(e.low), price: amount(e.price), sold: amount(e.sold, 0) });
+  }
+  if (e.kind === 'rebuy-done') return t('you bought at {price} after Watchdog sold {sold}', { price: amount(e.price), sold: amount(e.sold, 0) });
   if (e.kind === 'armed' || e.kind === 're-armed') {
     return t('peak {peak}; half sells at {first}, the rest at {second}', { peak: amount(e.peak), first: amount(e.firstStop), second: amount(e.secondStop) });
   }
   return e.summary ?? '';
+}
+
+/** Where a coin's buy-back signal stands: on, waiting for the low to hold, or waiting for the price (ADR-0034). */
+function rebuyState(r, g) {
+  if (r.signal) {
+    return el('span', { class: 'badge ok', text: t('Signal: the low has held {days} days and the price is {rise} above it; buying back what was sold is the backtested move', {
+      days: Math.round(g.rebuyCalmSeconds / 86400), rise: fallPercent(g.rebuyRise, 0) }) });
+  }
+  if ((ms(r.calmUntil) ?? 0) > Date.now()) {
+    return el('span', { class: 'muted', text: t('Waiting: the low of {low} must hold until {until}; then a signal at {price} or higher', {
+      low: whenText(r.lowAt), until: whenText(r.calmUntil), price: amount(r.signalPrice) }) });
+  }
+  return el('span', { class: 'muted', text: t('The low has held; a signal once the price reaches {price}', { price: amount(r.signalPrice) }) });
 }
 
 function renderGuard(view) {
@@ -343,13 +375,15 @@ function renderGuard(view) {
     alert.hidden = true;
     form.hidden = true;
     rows('guard-coins', [], () => [], t('Nothing to show.'));
+    rows('guard-rebuy', [], () => [], t('Nothing to show.'));
     rows('guard-events', [], () => [], t('Nothing to show.'));
     return;
   }
   const confirm = Math.round(g.confirmForSeconds / 60);
+  const gap = Math.round(g.stageGapSeconds / 60);
   document.getElementById('guard-rule').textContent = t(
-    'Sells half of a coin once its price has stayed {drop} below the highest price since your last buy for {confirm} min, and the rest at {second}. It never buys and never touches your orders.',
-    { drop: fallPercent(g.dropFraction), second: fallPercent(g.dropFraction * g.secondStopFactor), confirm });
+    'Never sells {keep} of each coin. Of the rest, half sells once the price has stayed {drop} below the highest price since your last buy for {confirm} min, and the other half at {second}, no sooner than {gap} min after the first. It never buys and never touches your orders.',
+    { keep: fallPercent(g.keepFraction), drop: fallPercent(g.dropFraction), second: fallPercent(g.dropFraction * g.secondStopFactor), confirm, gap });
   document.getElementById('guard-meta').textContent = [
     g.setAt ? t('fall set {ago}', { ago: ago(g.setAt) }) : t('fall as configured'),
     g.refreshedAt ? t('balances checked {ago}', { ago: ago(g.refreshedAt) }) : null,
@@ -364,21 +398,32 @@ function renderGuard(view) {
   // An applied fall shows at once: the engine's status, written once a minute, catches up with it.
   if (state.guardApplied && (ms(g.setAt) ?? 0) >= state.guardApplied.at) state.guardApplied = null;
   const shown = state.guardApplied?.dropFraction ?? g.dropFraction;
+  const kept = state.guardApplied?.keepFraction ?? g.keepFraction;
   if (state.guardApplied) {
-    document.getElementById('guard-rule').textContent = t('Applied: half sells at a fall of {drop}, the rest at {second}. This panel shows it within a minute.',
-      { drop: fallPercent(shown), second: fallPercent(shown * g.secondStopFactor) });
+    document.getElementById('guard-rule').textContent = t('Applied: half sells at a fall of {drop}, the rest at {second}, and {keep} is never sold. This panel shows it within a minute.',
+      { drop: fallPercent(shown), second: fallPercent(shown * g.secondStopFactor), keep: fallPercent(kept) });
   }
   const input = document.getElementById('guard-drop');
-  if (document.activeElement !== input && !state.guardPending && !state.guardEdited) input.value = String(Number((shown * 100).toFixed(1)));
+  const keepInput = document.getElementById('guard-keep');
+  const typing = [input, keepInput].includes(document.activeElement) || state.guardPending || state.guardEdited;
+  if (!typing) {
+    input.value = String(Number((shown * 100).toFixed(1)));
+    keepInput.value = String(Number((kept * 100).toFixed(1)));
+  }
   document.getElementById('guard-save').disabled = !!state.guardPending;
 
   rows('guard-coins', g.coins, (c) => [
     el('span', { class: 'chip', text: c.symbol }), td(amount(c.held, 0), 'num'), td(amount(c.mid), 'num'), td(amount(c.peak), 'num'),
-    td(amount(c.firstStop), 'num'), td(amount(c.secondStop), 'num'), c.stage === 0 ? t('Half') : t('The rest'), td(coinState(c, g), 'why'),
+    td(amount(c.firstStop), 'num'), td(amount(c.secondStop), 'num'), td(amount(c.kept, 0), 'num'), c.stage === 0 ? t('Half') : t('The rest'),
+    td(coinState(c, g), 'why'),
   ], t('No BTC or ETH held: nothing to guard.'));
+  rows('guard-rebuy', g.rebuy, (r) => [
+    el('span', { class: 'chip', text: r.symbol }), td(amount(r.sold, 0), 'num'), td(amount(r.low), 'num'), td(amount(r.signalPrice), 'num'),
+    td(rebuyState(r, g), 'why'),
+  ], t('Nothing sold since your last buy: nothing to buy back.'));
   rows('guard-events', g.events, (e) => [
     when(e.at), e.symbol ?? '–',
-    el('span', { class: `badge ${e.kind === 'sale' && e.sold > 0 ? 'bad' : ''}`, text: t(e.kind === 'sale' && !(e.sold > 0) ? 'No sale' : GUARD_EVENTS[e.kind] ?? e.kind) }),
+    el('span', { class: `badge ${e.kind === 'sale' && e.sold > 0 ? 'bad' : e.kind === 'rebuy-signal' ? 'ok' : ''}`, text: t(e.kind === 'sale' && !(e.sold > 0) ? 'No sale' : GUARD_EVENTS[e.kind] ?? e.kind) }),
     td(guardEventText(e), 'why'),
   ], t('No sales or changes in the last 48 hours.'));
 }
@@ -390,26 +435,30 @@ function openGuard() {
   const g = state.view?.guard;
   if (!g || state.guardPending) return;
   const value = Number(String(document.getElementById('guard-drop').value).replace(',', '.'));
+  const keep = Number(String(document.getElementById('guard-keep').value).replace(',', '.'));
   const form = document.getElementById('guard-dialog-form');
   form.reset();
   for (const input of form.querySelectorAll('input')) input.disabled = false;
-  guardChoice = { id: crypto.randomUUID(), dropPercent: value };
-  const valid = Number.isFinite(value) && value >= 2 && value <= 20 && Math.abs(value * 10 - Math.round(value * 10)) < 1e-6;
+  guardChoice = { id: crypto.randomUUID(), dropPercent: value, keepPercent: keep };
+  const tenths = (x) => Math.abs(x * 10 - Math.round(x * 10)) < 1e-6;
+  const valid = Number.isFinite(value) && value >= 2 && value <= 20 && tenths(value) && Number.isFinite(keep) && keep >= 0 && keep <= 50 && tenths(keep);
   const confirm = Math.round(g.confirmForSeconds / 60);
+  const gap = Math.round(g.stageGapSeconds / 60);
   document.getElementById('guard-summary').textContent = valid
-    ? t('Half of a coin sells once its price has stayed {drop} below the peak for {confirm} min, the rest at {second}. Now: {now}.',
-      { drop: fallPercent(value / 100), second: fallPercent((value / 100) * g.secondStopFactor), confirm, now: fallPercent(g.dropFraction) })
-    : t('The fall must be from 2% to 20%, to one decimal place.');
-  // A smaller fall can put a coin below its new stops at once: half of it sells after the confirmation, or all of it when
-  // the price is below the second stop too (its confirmation runs at the same time).
+    ? t('{keep} of each coin is never sold. Of the rest, half sells once the price has stayed {drop} below the peak for {confirm} min, the other half at {second}, no sooner than {gap} min later. Now: {now}, {nowKeep} kept.',
+      { keep: fallPercent(keep / 100), drop: fallPercent(value / 100), second: fallPercent((value / 100) * g.secondStopFactor), confirm, gap,
+        now: fallPercent(g.dropFraction), nowKeep: fallPercent(g.keepFraction) })
+    : t('The fall must be from 2% to 20% and the kept share from 0% to 50%, to one decimal place.');
+  // A smaller fall can put a coin below its new stops at once: half of what may be sold goes after the confirmation, the
+  // rest no sooner than the gap after it when the price is below the second stop too.
   const under = (c, f) => valid && c.mid !== null && c.peak !== null && c.mid <= c.peak * (1 - (value / 100) * f);
   const all = g.coins.filter((c) => under(c, g.secondStopFactor)).map((c) => c.symbol);
   const half = g.coins.filter((c) => c.stage === 0 && under(c, 1) && !all.includes(c.symbol)).map((c) => c.symbol);
   const warning = document.getElementById('guard-warning');
   warning.hidden = all.length + half.length === 0;
   warning.textContent = [
-    all.length ? t('{coins}: already below both new stops, so all of it sells in about {confirm} min unless the price recovers.', { coins: all.join(', '), confirm }) : null,
-    half.length ? t('{coins}: already below the new stop, so half of it sells in {confirm} min unless the price recovers.', { coins: half.join(', '), confirm }) : null,
+    all.length ? t('{coins}: already below both new stops: half of what may be sold goes in about {confirm} min and the rest no sooner than {gap} min after it, unless the price recovers.', { coins: all.join(', '), confirm, gap }) : null,
+    half.length ? t('{coins}: already below the new stop, so half of what may be sold goes in {confirm} min unless the price recovers.', { coins: half.join(', '), confirm }) : null,
   ].filter(Boolean).join(' ');
   document.getElementById('guard-error').hidden = true;
   document.getElementById('guard-send').disabled = !valid;
@@ -425,7 +474,7 @@ async function sendGuard(event) {
     error.hidden = false;
     return;
   }
-  const body = { id: guardChoice.id, dropPercent: guardChoice.dropPercent, confirmLive: form.elements.confirmLive.checked };
+  const body = { id: guardChoice.id, dropPercent: guardChoice.dropPercent, keepPercent: guardChoice.keepPercent, confirmLive: form.elements.confirmLive.checked };
   const send = document.getElementById('guard-send');
   const label = send.textContent;
   send.disabled = true;
@@ -472,7 +521,9 @@ function trackGuard(item) {
       if (!response.ok) return; // not readable yet, or offline for a moment
       const it = await response.json();
       if (it.status === 'new') return;
-        if (it.status === 'accepted' && it.dropFraction !== null) state.guardApplied = { dropFraction: it.dropFraction, at: ms(it.updatedAt) ?? Date.now() };
+      if (it.status === 'accepted' && (it.dropFraction !== null || it.keepFraction !== null)) {
+        state.guardApplied = { dropFraction: it.dropFraction ?? undefined, keepFraction: it.keepFraction ?? undefined, at: ms(it.updatedAt) ?? Date.now() };
+      }
       stop(`${label}: ${t(it.status)}. ${it.detail ? engineSays(it.detail, it.detailRu) : ''}`.trim(), it.status === 'accepted' ? 'ok' : 'bad');
     } catch (error) {
       if (error instanceof SignedOut) { clearInterval(timer); signedOut(); }
@@ -653,7 +704,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
   setupTabs();
   document.getElementById('guard-form').addEventListener('submit', (event) => { event.preventDefault(); openGuard(); });
-  document.getElementById('guard-drop').addEventListener('input', () => { state.guardEdited = true; }); // a refresh keeps what the owner typed
+  for (const id of ['guard-drop', 'guard-keep']) document.getElementById(id).addEventListener('input', () => { state.guardEdited = true; }); // a refresh keeps what the owner typed
   document.getElementById('guard-dialog-form').addEventListener('submit', sendGuard);
   document.getElementById('guard-cancel').addEventListener('click', () => document.getElementById('guard-dialog').close());
   await loadViewer();

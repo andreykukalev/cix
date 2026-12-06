@@ -28,17 +28,22 @@ public sealed class GuardSettingsTests
 
         public GuardSettingsService Service { get; }
 
-        public void Request(string id, string? drop, int minute = 0, string mode = "paper")
+        public void Request(string id, string? drop, int minute = 0, string mode = "paper", string? keep = null)
         {
             var at = Rig.T0.AddMinutes(minute);
-            Requests.Add(new JsonObject
+            var doc = new JsonObject
             {
                 ["id"] = id, ["day"] = at.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 ["createdAt"] = at.ToString("O", CultureInfo.InvariantCulture),
                 ["type"] = GuardSettingsService.RequestType, ["dropFraction"] = drop,
                 ["requestedBy"] = "owner", ["tradingMode"] = mode, ["status"] = "new",
-            });
+            };
+            if (keep is not null)
+                doc["keepFraction"] = keep;
+            Requests.Add(doc);
         }
+
+        public string? Detail(string id) => Requests.Find(id)!.Document["events"]!.AsArray().Last()!["detail"]!.GetValue<string>();
 
         public string? Status(string id) => Requests.Find(id)?.Document["status"]?.GetValue<string>();
 
@@ -135,5 +140,49 @@ public sealed class GuardSettingsTests
         other.Request("guard-req-0002", "0.05", mode: "other");
         Assert.Equal(0, await other.PollAsync());
         Assert.Equal(0.10m, other.Guard.DropFraction);
+    }
+
+    [Fact]
+    public async Task ASettingWithTheKeptShare_SetsBoth_AndSaysSo()
+    {
+        var s = new Setup();
+        s.Request("guard-req-0001", "0.08", keep: "0.4");
+
+        Assert.Equal(1, await s.PollAsync());
+
+        Assert.Equal((0.08m, 0.4m), (s.Guard.DropFraction, s.Guard.KeepFraction));
+        Assert.Equal("accepted", s.Status("guard-req-0001"));
+        Assert.Equal("Set: half sells at a fall of 8% from the peak, the rest at 12% (was 10%). Kept, never sold: 40% of each position (was 30%).",
+            s.Detail("guard-req-0001")); // the dashboard's Russian reads this format
+        Assert.Equal(["drop-set", "keep-set"], s.Rig.Journal.Entries.Where(e => e.Kind == GuardService.JournalKind).Select(e => e.Data!["event"]));
+    }
+
+    [Fact]
+    public async Task ASettingWithTheKeptShareAlone_LeavesTheFallAsItIs()
+    {
+        var s = new Setup();
+        s.Request("guard-req-0001", null, keep: "0");
+
+        await s.PollAsync();
+
+        Assert.Equal((0.10m, 0m), (s.Guard.DropFraction, s.Guard.KeepFraction));
+        Assert.Equal("Kept, never sold: 0% of each position (was 30%).", s.Detail("guard-req-0001"));
+    }
+
+    [Theory]
+    [InlineData("0.6")]
+    [InlineData("-0.1")]
+    [InlineData("0.123456")]
+    [InlineData("thirty")]
+    public async Task AKeptShareOutOfRange_IsRefused_AndChangesNothing(string keep)
+    {
+        var s = new Setup();
+        s.Request("guard-req-0001", "0.05", keep: keep);
+
+        await s.PollAsync();
+
+        Assert.Equal("invalid", s.Status("guard-req-0001"));
+        Assert.Equal((0.10m, 0.30m), (s.Guard.DropFraction, s.Guard.KeepFraction));
+        Assert.Equal("keepFraction must be a fraction from 0 to 0.50 (0% to 50%), to 0.01%.", s.Detail("guard-req-0001"));
     }
 }
