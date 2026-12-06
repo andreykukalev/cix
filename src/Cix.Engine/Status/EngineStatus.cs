@@ -59,6 +59,11 @@ public sealed record EngineStatus(
 /// <param name="SetBy">Who set it; null while the configured default applies.</param>
 /// <param name="Symbols">The guarded pairs, held or not.</param>
 /// <param name="RefreshedAt">When the stops were last worked out from the balances.</param>
+/// <param name="KeepFraction">The share of each position the guard never sells (ADR-0034).</param>
+/// <param name="StageGapSeconds">How long after the first stop's sale the rest may sell at the earliest.</param>
+/// <param name="Rebuy">The coins the guard sold some of since the owner last bought them, with the buy-back signal.</param>
+/// <param name="RebuyCalmSeconds">How long the low must hold for the buy-back signal.</param>
+/// <param name="RebuyRise">How far above the low the price must be for it.</param>
 public sealed record GuardStatus(
     decimal DropFraction,
     string? SetBy,
@@ -68,7 +73,12 @@ public sealed record GuardStatus(
     IReadOnlyList<Cix.Engine.Guard.GuardCoinView> Coins,
     decimal SecondStopFactor = Cix.Engine.Guard.GuardOptions.SecondStopFactor,
     int ConfirmForSeconds = 0,
-    IReadOnlyList<string>? Waiting = null);
+    IReadOnlyList<string>? Waiting = null,
+    decimal KeepFraction = 0m,
+    int StageGapSeconds = 0,
+    IReadOnlyList<Cix.Engine.Guard.GuardRebuyView>? Rebuy = null,
+    long RebuyCalmSeconds = 0,
+    decimal RebuyRise = 0m);
 
 /// <summary>
 /// The engine's stop-loss exits (<see cref="ProtectionService"/>), which run whatever the strategy, the agents or a halt do.
@@ -312,7 +322,8 @@ public sealed partial class EngineStatusService(
             return null;
         var saved = execution.GuardState;
         return new GuardStatus(guard.DropFraction, saved?.SetBy, saved?.SetAt, guard.Symbols, guard.RefreshedAt, guard.Coins,
-            ConfirmForSeconds: (int)guard.ConfirmFor.TotalSeconds, Waiting: guard.Waiting);
+            ConfirmForSeconds: (int)guard.ConfirmFor.TotalSeconds, Waiting: guard.Waiting, KeepFraction: guard.KeepFraction,
+            StageGapSeconds: (int)guard.StageGap.TotalSeconds, Rebuy: guard.Rebuy, RebuyCalmSeconds: (long)guard.RebuyCalm.TotalSeconds, RebuyRise: guard.RebuyRise);
     }
 
     private FiltersStatus? Filters()

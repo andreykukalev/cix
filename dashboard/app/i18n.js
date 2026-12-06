@@ -1233,8 +1233,8 @@
     Event: 'Событие',
     'Change when Watchdog sells': 'Изменить, когда Watchdog продаёт',
     'I understand this changes when Watchdog sells my real coins on Revolut X.': 'Я понимаю, что это меняет, когда Watchdog продаёт мои настоящие монеты на Revolut X.',
-    'Private to the owner: every page and API answer needs your Microsoft sign-in. The one change sent from the Crypto tab is the fall that makes Watchdog sell: it goes to the engine (real money) after you confirm, and the engine checks it.':
-      'Доступно только владельцу: каждая страница и ответ API требуют входа через Microsoft. Единственное изменение с вкладки «Крипто» это падение, при котором Watchdog продаёт: оно уходит в движок (реальные деньги) после вашего подтверждения, и движок его проверяет.',
+    'Private to the owner: every page and API answer needs your Microsoft sign-in. The one change sent from the Crypto tab is when Watchdog sells and what it keeps: it goes to the engine (real money) after you confirm, and the engine checks it.':
+      'Доступно только владельцу: каждая страница и ответ API требуют входа через Microsoft. Единственное изменение с вкладки «Крипто» это когда Watchdog продаёт и что не продаёт никогда: оно уходит в движок (реальные деньги) после вашего подтверждения, и движок его проверяет.',
     'In coins': 'В монетах',
     'Selling now': 'Продаётся сейчас',
     'Sale blocked: {problem}': 'Продажа заблокирована: {problem}',
@@ -1246,10 +1246,8 @@
     'peak {peak}; half sells at {first}, the rest at {second}': 'пик {peak}; половина продаётся при {first}, остальное при {second}',
     "The engine doesn't report Watchdog: it may be stopped, or an older version.": 'Движок не сообщает о Watchdog: возможно, он остановлен или это старая версия.',
     'Nothing to show.': 'Показать нечего.',
-    'Sells half of a coin once its price has stayed {drop} below the highest price since your last buy for {confirm} min, and the rest at {second}. It never buys and never touches your orders.':
-      'Продаёт половину монеты, когда её цена {confirm} мин держится на {drop} ниже максимума с вашей последней покупки, а остальное при падении на {second}. Никогда не покупает и не трогает ваши ордера.',
-    'fall set {ago}': 'падение задано {ago}',
-    'fall as configured': 'падение по умолчанию',
+    'settings changed {ago}': 'настройки изменены {ago}',
+    'settings as configured': 'настройки по умолчанию',
     'balances checked {ago}': 'балансы проверены {ago}',
     'Not guarded now, no fresh price: {coins}.': 'Сейчас без защиты, нет свежей цены: {coins}.',
     "The engine isn't reporting: nothing is guarded while it is stopped.": 'Движок не отвечает: пока он остановлен, ничего не защищено.',
@@ -1257,16 +1255,10 @@
     'The rest': 'Остальное',
     'No BTC or ETH held: nothing to guard.': 'BTC и ETH нет: защищать нечего.',
     'No sales or changes in the last 48 hours.': 'За 48 часов продаж и изменений не было.',
-    'Half of a coin sells once its price has stayed {drop} below the peak for {confirm} min, the rest at {second}. Now: {now}.':
-      'Половина монеты продаётся, когда цена {confirm} мин держится на {drop} ниже пика, остальное при {second}. Сейчас: {now}.',
-    'The fall must be from 2% to 20%, to one decimal place.': 'Падение должно быть от 2% до 20%, с точностью до десятой.',
-    '{coins}: already below both new stops, so all of it sells in about {confirm} min unless the price recovers.': '{coins}: цена уже ниже обоих новых стопов, всё продастся примерно через {confirm} мин, если цена не вернётся.',
-    '{coins}: already below the new stop, so half of it sells in {confirm} min unless the price recovers.': '{coins}: цена уже ниже нового стопа, половина продастся через {confirm} мин, если цена не вернётся.',
     'Tick the box first: this changes when your real coins are sold.': 'Сначала поставьте галочку: это меняет, когда продаются ваши настоящие монеты.',
     '{label}: no answer after 5 minutes; the request has expired. Check the Watchdog panel and save again if needed.': '{label}: нет ответа за 5 минут, запрос истёк. Проверьте панель Watchdog и сохраните ещё раз, если нужно.',
     'No sale': 'Без продажи',
     'Stop reached: sells at the next order book check': 'Стоп сработал: продаёт при следующей проверке стакана',
-    'Applied: half sells at a fall of {drop}, the rest at {second}. This panel shows it within a minute.': 'Применено: половина продаётся при падении на {drop}, остальное при {second}. Панель покажет это в течение минуты.',
     Armed: 'Включён',
     'Re-armed after a buy': 'Перезапущен после покупки',
     'No longer held': 'Больше не в портфеле',
@@ -1278,6 +1270,34 @@
     'stopped with the engine': 'остановлено вместе с движком',
     'stopped: another engine took over': 'остановлено: работу взял другой движок',
     'nothing to sell': 'продавать нечего',
+    // --- Watchdog: the kept share, the wait between the stops and the buy-back signal (ADR-0034) ----------------------------
+    'Kept, never sold, %': 'Не продаётся никогда, %',
+    'Never sold': 'Не продаётся',
+    'Buy back': 'Выкуп',
+    "(a hint after Watchdog's sales: it never buys)": '(подсказка после продаж Watchdog: сам он не покупает)',
+    'Low since the sale': 'Минимум после продажи',
+    'Signal at': 'Сигнал от',
+    'Kept share changed': 'Ядро изменено',
+    'Buy-back signal': 'Сигнал на выкуп',
+    'Bought back': 'Выкуплено',
+    'Half sold; the rest may sell from {time}, if the price is still below its stop': 'Половина продана; остальное может продаться с {time}, если цена всё ещё ниже стопа',
+    'the low {low} held and the price is {price}: buying back the {sold} sold is the backtested move': 'минимум {low} удержался, цена {price}: по бэктесту пора выкупать проданные {sold}',
+    'you bought at {price} after Watchdog sold {sold}': 'вы купили по {price} после того, как Watchdog продал {sold}',
+    'Signal: the low has held {days} days and the price is {rise} above it; buying back what was sold is the backtested move':
+      'Сигнал: минимум держится {days} дней и цена на {rise} выше него; по бэктесту пора выкупать проданное',
+    'Waiting: the low set {low} must hold until {until}; then a signal at {price} or higher': 'Ждём: минимум от {low} должен продержаться до {until}; потом сигнал при цене от {price}',
+    'The low has held; a signal once the price reaches {price}': 'Минимум удержался; сигнал, когда цена дойдёт до {price}',
+    'Nothing sold since your last buy: nothing to buy back.': 'С вашей последней покупки ничего не продано: выкупать нечего.',
+    'Never sells {keep} of each coin. Of the rest, half sells once the price has stayed {drop} below the highest price since your last buy for {confirm} min, and the other half at {second}, no sooner than {gap} min after the first. It never buys and never touches your orders.':
+      'Никогда не продаёт {keep} каждой монеты. Из остального половина продаётся, когда цена {confirm} мин держится на {drop} ниже максимума с вашей последней покупки, а вторая половина при {second}, но не раньше чем через {gap} мин после первой. Никогда не покупает и не трогает ваши ордера.',
+    'Applied: half sells at a fall of {drop}, the rest at {second}, and {keep} is never sold. This panel shows it within a minute.':
+      'Применено: половина продаётся при падении на {drop}, остальное при {second}, а {keep} не продаётся никогда. Панель покажет это в течение минуты.',
+    '{keep} of each coin is never sold. Of the rest, half sells once the price has stayed {drop} below the peak for {confirm} min, the other half at {second}, no sooner than {gap} min later. Now: {now}, {nowKeep} kept.':
+      '{keep} каждой монеты не продаётся никогда. Из остального половина продаётся, когда цена {confirm} мин держится на {drop} ниже пика, вторая половина при {second}, не раньше чем через {gap} мин. Сейчас: {now}, не продаётся {nowKeep}.',
+    'The fall must be from 2% to 20% and the kept share from 0% to 50%, to one decimal place.': 'Падение должно быть от 2% до 20%, а неприкосновенная доля от 0% до 50%, с точностью до десятой.',
+    '{coins}: already below both new stops: half of what may be sold goes in about {confirm} min and the rest no sooner than {gap} min after it, unless the price recovers.':
+      '{coins}: цена уже ниже обоих новых стопов: половина продаваемого уйдёт примерно через {confirm} мин, остальное не раньше чем через {gap} мин после этого, если цена не вернётся.',
+    '{coins}: already below the new stop, so half of what may be sold goes in {confirm} min unless the price recovers.': '{coins}: цена уже ниже нового стопа, половина продаваемого уйдёт через {confirm} мин, если цена не вернётся.',
   }));
 
   /** Engine text with figures in it: [pattern, Russian with $1… for the parts]. */

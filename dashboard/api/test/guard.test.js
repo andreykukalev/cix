@@ -64,8 +64,10 @@ test('the Watchdog view takes the status guard part and the guard sales from the
   assert.deepEqual(view.waiting, ['ETH-EUR']);
   assert.deepEqual(view.coins[0], {
     symbol: 'BTC-EUR', held: 0.002, mid: 58000, peak: 60000, peakAt: null, armedAt: null, stage: 0, stop: 54000, firstStop: 54000,
-    secondStop: 51000, belowSince: null, armed: false,
+    secondStop: 51000, belowSince: null, armed: false, kept: 0, restNotBefore: null,
   });
+  assert.equal(view.keepFraction, 0); // an engine from before ADR-0034 keeps nothing
+  assert.deepEqual(view.rebuy, []);
   assert.deepEqual(view.exiting, ['BTC-EUR']);
   assert.equal(view.blocked[0].problem, 'coins-reserved');
   assert.deepEqual(view.events.map((e) => e.kind), ['sale', 'armed']);
@@ -81,4 +83,50 @@ test('the engine\'s Watchdog setting outcomes have their Russian', () => {
   assert.equal(engineTextRu('A newer Watchdog setting replaced this one.'), 'Его заменила более новая настройка Watchdog.');
   assert.equal(engineTextRu('The request was more than 5 minutes old when the engine saw it; save the setting again.'),
     'Когда движок увидел запрос, ему было больше 5 минут; сохраните настройку ещё раз.');
+});
+
+test('a Watchdog setting can carry the share never sold, alone or with the fall', () => {
+  const both = guardRequestDocument({ id: ID, dropPercent: 8, keepPercent: 30, confirmLive: true }, NOW);
+  assert.equal(both.dropFraction, '0.08');
+  assert.equal(both.keepFraction, '0.3');
+  const keep = guardRequestDocument({ id: ID, keepPercent: '0', confirmLive: true }, NOW);
+  assert.equal(keep.keepFraction, '0');
+  assert.equal('dropFraction' in keep, false);
+  for (const keepPercent of [-1, 50.1, 12.25, 'half', ' ']) {
+    assert.throws(() => guardRequestDocument({ id: ID, dropPercent: 8, keepPercent, confirmLive: true }, NOW), RequestError, String(keepPercent));
+  }
+  assert.equal(guardRequestItem({ id: ID, keepFraction: '0.3' }).keepFraction, 0.3);
+});
+
+test('the Watchdog view shows what is kept, when the rest may sell, and the buy-back signal', () => {
+  const status = {
+    guard: {
+      dropFraction: '0.1', keepFraction: '0.3', stageGapSeconds: '3600', rebuyCalmSeconds: '1209600', rebuyRise: '0.05', symbols: ['BTC-EUR'],
+      coins: [{ symbol: 'BTC-EUR', held: '0.0013', stage: '1', kept: '0.0006', restNotBefore: '2026-12-05T11:00:00Z' }],
+      rebuy: [{ symbol: 'BTC-EUR', sold: '0.0007', soldAt: '2026-12-05T10:00:00Z', low: '52000', lowAt: '2026-12-05T10:30:00Z',
+        calmUntil: '2026-12-19T10:30:00Z', signalPrice: '54600', signal: false, mid: '53000' }],
+    },
+  };
+  const entries = [
+    { at: '2026-12-05T09:00:00Z', kind: 'guard', data: { event: 'keep-set', keepFraction: '0.3', keepBefore: '0' } },
+    { at: '2026-12-19T11:00:00Z', kind: 'guard', data: { event: 'rebuy-signal', symbol: 'BTC-EUR', sold: '0.0007', low: '52000', price: '54700' } },
+  ];
+
+  const view = guardView(status, entries);
+
+  assert.deepEqual([view.keepFraction, view.stageGapSeconds, view.rebuyCalmSeconds, view.rebuyRise], [0.3, 3600, 1209600, 0.05]);
+  assert.deepEqual([view.coins[0].kept, view.coins[0].restNotBefore], [0.0006, '2026-12-05T11:00:00Z']);
+  assert.deepEqual(view.rebuy[0], {
+    symbol: 'BTC-EUR', sold: 0.0007, soldAt: '2026-12-05T10:00:00Z', low: 52000, lowAt: '2026-12-05T10:30:00Z',
+    calmUntil: '2026-12-19T10:30:00Z', signalPrice: 54600, signal: false, signalAt: null, mid: 53000,
+  });
+  assert.deepEqual(view.events.map((e) => [e.kind, e.keepFraction ?? e.price]), [['rebuy-signal', 54700], ['keep-set', 0.3]]);
+});
+
+test('the engine\'s kept-share outcomes have their Russian', () => {
+  const { engineTextRu } = require('../src/engineText');
+  assert.equal(engineTextRu('Set: half sells at a fall of 8% from the peak, the rest at 12% (was 10%). Kept, never sold: 40% of each position (was 30%).'),
+    'Задано: половина продаётся при падении на 8% от пика, остальное при 12% (было 10%). Не продаётся никогда: 40% каждой позиции (было 30%).');
+  assert.equal(engineTextRu('Kept, never sold: 0% of each position (was 30%).'), 'Не продаётся никогда: 0% каждой позиции (было 30%).');
+  assert.equal(engineTextRu('keepFraction must be a fraction from 0 to 0.50 (0% to 50%), to 0.01%.'), 'Неприкосновенная доля должна быть от 0% до 50%.');
 });
