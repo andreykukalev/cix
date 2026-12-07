@@ -7,9 +7,10 @@ namespace Cix.Engine.Guard;
 
 /// <summary>
 /// The Watchdog field on the dashboard (ADR-0033): <see cref="RequestType"/> documents in the <c>requests</c> container, which
-/// the dashboard can only create, each with the fall that sells the first half (<c>dropFraction</c>, 2% to 20%). The newest
-/// valid request sets it through <see cref="GuardService.SetDropAsync"/>; older new ones are superseded. The request's
-/// document records what became of it.
+/// the dashboard can only create, each with the fall that sells the first half (<c>dropFraction</c>, 2% to 20%), the share of
+/// each position the guard never sells (<c>keepFraction</c>, 0% to 50%, ADR-0034), or both. The newest valid request sets them
+/// through <see cref="GuardService.SetAsync"/>; older new ones are superseded. The request's document records what became of
+/// it.
 /// </summary>
 public sealed partial class GuardSettingsService(
     IManualRequestStore requests,
@@ -78,7 +79,7 @@ public sealed partial class GuardSettingsService(
             return 0;
         var parsed = found.Select(r => (Stored: r, Parsed: Parse(r.Document, now)))
             .OrderBy(p => p.Parsed.CreatedAt ?? DateTimeOffset.MinValue).ThenBy(p => p.Stored.Id, StringComparer.Ordinal).ToList();
-        var newest = parsed.LastOrDefault(p => p.Parsed.Drop is not null && !_outcomes.ContainsKey(p.Stored.Id)).Stored;
+        var newest = parsed.LastOrDefault(p => p.Parsed.Valid && !_outcomes.ContainsKey(p.Stored.Id)).Stored;
 
         // The newest first: older ones are superseded only once it has acted, so a failure drops none of them.
         var handled = 0;
@@ -87,7 +88,7 @@ public sealed partial class GuardSettingsService(
             string status, detail;
             if (_outcomes.TryGetValue(stored.Id, out var done))
                 (status, detail) = done;
-            else if (request.Drop is null)
+            else if (!request.Valid)
                 (status, detail) = (request.Expired ? ManualRequestStatus.Expired : ManualRequestStatus.Invalid, request.Problem!);
             else if (!ReferenceEquals(stored, newest) || request.CreatedAt <= _lastActedAt)
                 (status, detail) = ("superseded", "A newer Watchdog setting replaced this one.");
@@ -126,14 +127,21 @@ public sealed partial class GuardSettingsService(
                 $"At most {MaxActsPerDay} Watchdog settings a day reach the engine; this one didn't.")));
         }
 
-        var drop = request.Drop!.Value;
         try
         {
-            var before = await guard.SetDropAsync(drop, Owner, request.CreatedAt).ConfigureAwait(false);
+            var (dropBefore, keepBefore) = await guard.SetAsync(request.Drop, request.Keep, Owner, request.CreatedAt).ConfigureAwait(false);
             _actsToday++;
-            LogActed(logger, drop, ManualRequestDocument.SafeIdOrInvalid(id));
-            return Remember(id, request, ("accepted", string.Create(CultureInfo.InvariantCulture,
-                $"Set: half sells at a fall of {GuardService.Percent(drop)} from the peak, the rest at {GuardService.Percent(drop * GuardOptions.SecondStopFactor)} (was {GuardService.Percent(before)}).")));
+            LogActed(logger, request.Drop ?? guard.DropFraction, request.Keep ?? guard.KeepFraction, ManualRequestDocument.SafeIdOrInvalid(id));
+            var parts = new List<string>();
+            if (request.Drop is { } drop)
+            {
+                parts.Add(string.Create(CultureInfo.InvariantCulture,
+                    $"Set: half sells at a fall of {GuardService.Percent(drop)} from the peak, the rest at {GuardService.Percent(drop * GuardOptions.SecondStopFactor)} (was {GuardService.Percent(dropBefore)})."));
+            }
+
+            if (request.Keep is { } keep)
+                parts.Add(string.Create(CultureInfo.InvariantCulture, $"Kept, never sold: {GuardService.Percent(keep)} of each position (was {GuardService.Percent(keepBefore)})."));
+            return Remember(id, request, ("accepted", string.Join(' ', parts)));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
@@ -176,7 +184,11 @@ public sealed partial class GuardSettingsService(
         }
     }
 
-    internal sealed record ParsedRequest(decimal? Drop, DateTimeOffset? CreatedAt, string? Problem, bool Expired = false);
+    internal sealed record ParsedRequest(decimal? Drop, DateTimeOffset? CreatedAt, string? Problem, bool Expired = false, decimal? Keep = null)
+    {
+        /// <summary>A request that sets something: no problem found, and a fall or a kept share to set.</summary>
+        public bool Valid => Problem is null && (Drop is not null || Keep is not null);
+    }
 
     /// <summary>A dashboard request as a fall to set, or why it can't be one. The engine trusts nothing in the document.</summary>
     internal static ParsedRequest Parse(JsonObject document, DateTimeOffset now)
@@ -192,21 +204,33 @@ public sealed partial class GuardSettingsService(
             return new ParsedRequest(null, createdAt, "day must be the UTC date of createdAt.");
         if (createdAt - now > ClockSkew)
             return new ParsedRequest(null, createdAt, "The request's time is in the future.");
-        var text = ManualRequestDocument.Field(document, "dropFraction");
-        if (text is null || !decimal.TryParse(text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var drop)
-            || !GuardOptions.IsValidDrop(drop) || decimal.Round(drop, 4) != drop)
+        var dropText = ManualRequestDocument.Field(document, "dropFraction");
+        var keepText = ManualRequestDocument.Field(document, "keepFraction");
+        if (dropText is null && keepText is null)
+            return new ParsedRequest(null, createdAt, "The request sets nothing: it needs dropFraction, keepFraction or both.");
+        decimal? drop = null, keep = null;
+        if (dropText is not null)
         {
-            return new ParsedRequest(null, createdAt, "dropFraction must be a fraction from 0.02 to 0.20 (2% to 20%), to 0.01%.");
+            if (!decimal.TryParse(dropText, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var d) || !GuardOptions.IsValidDrop(d) || decimal.Round(d, 4) != d)
+                return new ParsedRequest(null, createdAt, "dropFraction must be a fraction from 0.02 to 0.20 (2% to 20%), to 0.01%.");
+            drop = d;
+        }
+
+        if (keepText is not null)
+        {
+            if (!decimal.TryParse(keepText, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var k) || !GuardOptions.IsValidKeep(k) || decimal.Round(k, 4) != k)
+                return new ParsedRequest(null, createdAt, "keepFraction must be a fraction from 0 to 0.50 (0% to 50%), to 0.01%.");
+            keep = k;
         }
 
         if (now - createdAt > RequestMaxAge)
             return new ParsedRequest(null, createdAt, "The request was more than 5 minutes old when the engine saw it; save the setting again.", Expired: true);
-        return new ParsedRequest(drop, createdAt, null);
+        return new ParsedRequest(drop, createdAt, null, Keep: keep);
     }
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Watchdog settings could not be read, applied or updated ({Error}); retried at the next poll")]
     private static partial void LogFailed(ILogger logger, string error);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Owner set the Watchdog fall to {Drop} (request {Id})")]
-    private static partial void LogActed(ILogger logger, decimal drop, string id);
+    [LoggerMessage(Level = LogLevel.Information, Message = "Owner set the Watchdog fall to {Drop} and the kept share to {Keep} (request {Id})")]
+    private static partial void LogActed(ILogger logger, decimal drop, decimal keep, string id);
 }

@@ -74,6 +74,11 @@ const FORMATS = [
   // --- Watchdog settings (src/Cix.Engine/Guard/GuardSettingsService.cs) ----------------------------------------------------
   [/^Set: half sells at a fall of (\S+) from the peak, the rest at (\S+) \(was (\S+)\)\.$/,
     (m) => `Задано: половина продаётся при падении на ${m[1]} от пика, остальное при ${m[2]} (было ${m[3]}).`],
+  [/^Set: half sells at a fall of (\S+) from the peak, the rest at (\S+) \(was (\S+)\)\. Kept, never sold: (\S+) of each position \(was (\S+)\)\.$/,
+    (m) => `Задано: половина продаётся при падении на ${m[1]} от пика, остальное при ${m[2]} (было ${m[3]}). Не продаётся никогда: ${m[4]} каждой позиции (было ${m[5]}).`],
+  [/^Kept, never sold: (\S+) of each position \(was (\S+)\)\.$/, (m) => `Не продаётся никогда: ${m[1]} каждой позиции (было ${m[2]}).`],
+  [/^keepFraction must be a fraction from 0 to 0\.50 \(0% to 50%\), to 0\.01%\.$/, 'Неприкосновенная доля должна быть от 0% до 50%.'],
+  [/^The request sets nothing: it needs dropFraction, keepFraction or both\.$/, 'Запрос ничего не задаёт: нужно падение, неприкосновенная доля или оба.'],
   [/^A newer Watchdog setting replaced this one\.$/, 'Его заменила более новая настройка Watchdog.'],
   [/^At most (\d+) Watchdog settings a day reach the engine; this one didn't\.$/, (m) => `Не больше ${m[1]} настроек Watchdog в день; эта не применена.`],
   [/^dropFraction must be a fraction from 0\.02 to 0\.20 \(2% to 20%\), to 0\.01%\.$/, 'Падение должно быть от 2% до 20%.'],

@@ -21,10 +21,14 @@ public sealed class GuardTests
 
     private sealed class GuardRig
     {
-        public GuardRig(decimal btc = 0.002m, decimal drop = 0.10m, TimeSpan? confirm = null, IEngineStateStore? store = null)
+        /// <summary>
+        /// A guard on <paramref name="btc"/> BTC. The rules of ADR-0033 alone unless asked: nothing kept and no wait between the
+        /// stops; <see cref="Defaults"/> is the guard as configured since ADR-0034.
+        /// </summary>
+        public GuardRig(decimal btc = 0.002m, decimal drop = 0.10m, TimeSpan? confirm = null, IEngineStateStore? store = null, GuardOptions? options = null)
         {
             Rig = new Rig(eur: 200m, btc: btc, store: store, protectiveOnly: true);
-            Options = new GuardOptions { Enabled = true, DropFraction = drop, ConfirmFor = confirm ?? TimeSpan.Zero };
+            Options = options ?? new GuardOptions { Enabled = true, DropFraction = drop, ConfirmFor = confirm ?? TimeSpan.Zero, KeepFraction = 0m, StageGap = TimeSpan.Zero };
             Trigger = new ProtectionTrigger(Rig.Time, onMid: true);
             Guard = NewGuard(Rig.Store);
             Protection = new ProtectionRig(Rig, stops: Guard.StopsAsync, trigger: Trigger, maxSell: Guard.MaxSell, exitEnded: Guard.OnExitEnded)
@@ -75,6 +79,10 @@ public sealed class GuardTests
         }
 
         public GuardCoinView Coin => Assert.Single(Guard.Coins);
+
+        /// <summary>The guard as appsettings.json configures it: 30% kept, an hour between the stops, 3 minutes' confirmation.</summary>
+        public static GuardRig Defaults(decimal btc = 0.002m, IEngineStateStore? store = null) =>
+            new(btc, store: store, options: new GuardOptions { Enabled = true });
 
         public IReadOnlyList<Journal.JournalEntry> GuardEntries(string? ev = null) =>
             Rig.Journal.Entries.Where(e => e.Kind == GuardService.JournalKind && (ev is null || e.Data?["event"] == ev)).ToList();
@@ -543,14 +551,15 @@ public sealed class GuardTests
     {
         var state = new InMemoryEngineStateStore().Current with { Guard = new GuardState(0.07m, "owner", Rig.T0, new Dictionary<string, GuardCoin>
         {
-            [Btc] = new(0.002m, 70_000.12345678m, Rig.T0, Rig.T0.AddDays(-1), 1, 0.004m, 0.001m),
-        }) };
+            [Btc] = new(0.002m, 70_000.12345678m, Rig.T0, Rig.T0.AddDays(-1), 1, 0.004m, 0.001m, 0.004m, Rig.T0.AddMinutes(5)),
+        }, KeepFraction: 0.25m, Rebuy: new Dictionary<string, GuardRebuy> { [Btc] = new(0.001m, Rig.T0, 52_000.5m, Rig.T0.AddDays(1), Rig.T0.AddDays(15)) }) };
         var options = Persistence.CosmosDb.Json;
 
         var back = System.Text.Json.JsonSerializer.Deserialize<EngineState>(System.Text.Json.JsonSerializer.Serialize(state, options), options)!;
 
         Assert.Equal(state.Guard!.Coins![Btc], back.Guard!.Coins![Btc]);
-        Assert.Equal((0.07m, "owner"), (back.Guard.DropFraction, back.Guard.SetBy));
+        Assert.Equal((0.07m, "owner", 0.25m), (back.Guard.DropFraction, back.Guard.SetBy, back.Guard.KeepFraction));
+        Assert.Equal(state.Guard.Rebuy![Btc], back.Guard.Rebuy![Btc]);
     }
 
     [Fact]
@@ -768,4 +777,268 @@ public sealed class GuardTests
         Assert.Equal((0.10m, TimeSpan.FromMinutes(3)), (options.DropFraction, options.ConfirmFor));
         Assert.True(config.GetValue("Protection:Enabled", false));
     }
+
+    // --- ADR-0034: a kept share, a wait between the stops, and the buy-back signal ---------------------------------------------
+
+    [Fact]
+    public void TheDefaults_KeepThirtyPercent_WaitAnHourBetweenTheStops_AndSignalAfterFourteenQuietDays()
+    {
+        var o = new GuardOptions();
+
+        Assert.Equal((0.30m, TimeSpan.FromHours(1), TimeSpan.FromDays(14), 0.05m), (o.KeepFraction, o.StageGap, o.RebuyCalm, o.RebuyRise));
+    }
+
+    [Fact]
+    public async Task ACrashThroughBothStops_NeverSellsEverything_AndTheRestWaitsAnHourAfterTheFirstSale()
+    {
+        var g = GuardRig.Defaults(btc: 0.002m); // 0.0006 kept: 0.0007 at each stop
+        await g.RefreshAsync(); // half of what may be sold at 54,000, the rest at 51,000
+
+        g.Hold(45_000m, TimeSpan.FromMinutes(3)); // through both stops at once
+        Assert.Equal(1, await g.RefreshAsync());
+        Assert.Equal(0.0013m, await g.Protection.Held());
+        Assert.Equal((1, 0.0006m), (g.Coin.Stage, g.Coin.Kept));
+        Assert.Equal(g.Rig.Time.GetUtcNow() + TimeSpan.FromHours(1), g.Coin.RestNotBefore);
+
+        g.Hold(45_000m, TimeSpan.FromMinutes(59)); // still below the second stop, but not an hour since the first sale
+        Assert.Equal(0, await g.RefreshAsync());
+        Assert.Null(g.Trigger.StopFor(Btc));
+        Assert.Equal(0.0013m, await g.Protection.Held());
+
+        g.Hold(45_000m, TimeSpan.FromMinutes(2));
+        Assert.Equal(1, await g.RefreshAsync());
+        Assert.Equal(0.0006m, await g.Protection.Held()); // the kept share stays
+
+        g.Hold(30_000m, TimeSpan.FromHours(2)); // however far it falls
+        Assert.Equal(0, await g.RefreshAsync());
+        Assert.Null(g.Trigger.StopFor(Btc));
+        Assert.Equal(0.0006m, await g.Protection.Held());
+        Assert.Equal(2, g.Protection.Orders().Count);
+    }
+
+    [Fact]
+    public async Task TheKeptShare_SetFromTheDashboard_ChangesWhatAnExitSells()
+    {
+        var g = GuardRig.Defaults(btc: 0.002m);
+        await g.RefreshAsync();
+
+        var (_, keepBefore) = await g.Guard.SetAsync(null, 0.5m, "owner");
+
+        Assert.Equal((0.30m, 0.5m, 0.10m), (keepBefore, g.Guard.KeepFraction, g.Guard.DropFraction)); // the fall stays
+        Assert.Equal(0.5m, g.Rig.Store.Current.Guard!.KeepFraction);
+        var entry = Assert.Single(g.GuardEntries("keep-set"));
+        Assert.Equal(("0.5", "0.30"), (entry.Data!["keepFraction"], entry.Data["keepBefore"]));
+        Assert.Empty(g.GuardEntries("drop-set"));
+
+        g.Hold(53_000m, TimeSpan.FromMinutes(3));
+        Assert.Equal(1, await g.RefreshAsync());
+        Assert.Equal(0.0015m, await g.Protection.Held()); // a quarter: half of the half that may be sold
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => g.Guard.SetAsync(null, 0.6m, "owner"));
+    }
+
+    [Fact]
+    public async Task TheOwnersOwnSale_ShrinksTheKeptShareInProportion_TheGuardsDoesNot()
+    {
+        var g = GuardRig.Defaults(btc: 0.004m);
+        await g.RefreshAsync();
+        Assert.Equal(0.0012m, g.Coin.Kept);
+
+        g.Rig.Exchange.ExtraBalances["BTC"] = -0.002m; // the owner sells half by hand
+        await g.RefreshAsync();
+        await g.RefreshAsync();
+        Assert.Equal((0.002m, 0.0006m), (g.Coin.Held, g.Coin.Kept));
+
+        g.Hold(53_000m, TimeSpan.FromMinutes(3));
+        await g.RefreshAsync();
+        Assert.Equal((0.0013m, 0.0006m), (g.Coin.Held, g.Coin.Kept));
+    }
+
+    [Fact]
+    public async Task TheBuyBackSignal_WaitsFourteenDaysWithoutANewLow_AndFivePercentAboveIt()
+    {
+        var g = GuardRig.Defaults(btc: 0.002m);
+        await g.RefreshAsync();
+        g.Hold(53_000m, TimeSpan.FromMinutes(3));
+        await g.RefreshAsync(); // 0.0007 sold
+
+        var rebuy = Assert.Single(g.Guard.Rebuy);
+        Assert.Equal((0.0007m, 53_000m, false), (rebuy.Sold, rebuy.Low, rebuy.Signal));
+
+        g.Mid(52_100m);
+        g.Mid(52_000m); // two mids in a row lower: the low is the higher of them, 52,100, then 52,000
+        g.Mid(48_000m); // one wick: 52,000 and 48,000 make 52,000, not 48,000
+        var lowAt = g.Rig.Time.GetUtcNow();
+        g.Mid(52_500m);
+        rebuy = Assert.Single(g.Guard.Rebuy);
+        Assert.Equal((52_000m, 54_600m), (rebuy.Low, rebuy.SignalPrice));
+
+        Day(55_000m, days: 13); // above the signal price, but the low is only 13 days old
+        await g.RefreshAsync();
+        Assert.False(Assert.Single(g.Guard.Rebuy).Signal);
+        Assert.Empty(g.GuardEntries("rebuy-signal"));
+
+        Day(54_000m, days: 2); // 15 days, but below the signal price
+        await g.RefreshAsync();
+        Assert.Empty(g.GuardEntries("rebuy-signal"));
+
+        g.Mid(55_000m);
+        g.Mid(55_000m);
+        await g.RefreshAsync();
+        rebuy = Assert.Single(g.Guard.Rebuy);
+        Assert.True(rebuy.Signal);
+        Assert.Equal(lowAt + TimeSpan.FromDays(14), rebuy.CalmUntil);
+        var signal = Assert.Single(g.GuardEntries("rebuy-signal"));
+        Assert.Equal((0.0007m, 52_000m), (ProtectionRig.D(signal.Data!["sold"]), ProtectionRig.D(signal.Data["low"])));
+
+        g.Mid(51_500m);
+        g.Mid(51_000m); // a new low: the wait starts again
+        Assert.Equal((51_500m, false), (g.Guard.Rebuy[0].Low, g.Guard.Rebuy[0].Signal));
+
+        g.Rig.Exchange.ExtraBalances["BTC"] = 0.0007m; // the owner buys back
+        await g.RefreshAsync();
+        await g.RefreshAsync();
+        Assert.Empty(g.Guard.Rebuy);
+        Assert.Single(g.GuardEntries("rebuy-done"));
+        Assert.Null(g.Rig.Store.Current.Guard!.Rebuy);
+
+        void Day(decimal mid, int days)
+        {
+            for (var d = 0; d < days; d++)
+            {
+                g.Mid(mid, TimeSpan.FromDays(1));
+                g.Mid(mid);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ARestart_KeepsTheKeptShare_TheWaitForTheRest_AndTheLowSinceTheSale()
+    {
+        var store = new InMemoryEngineStateStore();
+        var g = GuardRig.Defaults(btc: 0.002m, store: store);
+        await g.RefreshAsync();
+        g.Hold(53_000m, TimeSpan.FromMinutes(3));
+        await g.RefreshAsync(); // the first stop sold
+        var restNotBefore = g.Coin.RestNotBefore;
+
+        var restarted = g.NewGuard(store);
+        await restarted.StopsAsync(CancellationToken.None);
+
+        var coin = Assert.Single(restarted.Coins);
+        Assert.Equal((1, 0.0013m, 0.0006m, restNotBefore), (coin.Stage, coin.Held, coin.Kept, coin.RestNotBefore));
+        Assert.Equal((0.0007m, 53_000m), (restarted.Rebuy[0].Sold, restarted.Rebuy[0].Low));
+    }
+
+    [Fact]
+    public async Task APartialFirstSale_ThenALargerKeptShare_LeavesTheRestToTheSecondStop_NotWithoutAStop()
+    {
+        var g = new GuardRig(btc: 0.004m, options: new GuardOptions { Enabled = true, ConfirmFor = TimeSpan.Zero }); // 0.0012 kept
+        await g.RefreshAsync();
+        g.Protection.Book = (_, n) => n == 1
+            ? new MarketQuote(Btc, 52_995m, 0.0012m, 53_005m, 0.01m, g.Rig.Time.GetUtcNow()) // 0.0012 of the 0.0014 half bid
+            : new MarketQuote(Btc, 59_995m, 0.01m, 60_005m, 0.01m, g.Rig.Time.GetUtcNow()); // back up
+        g.Mid(53_000m);
+        Assert.Equal(1, await g.RefreshAsync());
+        Assert.Equal((0, 0.0028m), (g.Coin.Stage, g.Coin.Held));
+        g.Protection.Book = null;
+
+        await g.Guard.SetAsync(null, 0.5m, "owner"); // 0.002 kept: the half of what may be sold (0.001) is already sold
+
+        Assert.Equal((1, 0.002m), (g.Coin.Stage, g.Coin.Kept));
+        Assert.Equal(g.Rig.Time.GetUtcNow() + TimeSpan.FromHours(1), g.Coin.RestNotBefore);
+        g.Hold(50_000m, TimeSpan.FromMinutes(61)); // below the second stop, an hour on
+        Assert.Equal(1, await g.RefreshAsync());
+        Assert.Equal(0.002m, await g.Protection.Held()); // the rest above the kept share sold
+    }
+
+    [Fact]
+    public void AFirstStageSavedBeforeTheKeptShare_WithItsHalfSold_MovesOnToTheSecondStop()
+    {
+        var store = new InMemoryEngineStateStore();
+        store.Update(s => s with { Guard = new GuardState(Coins: new Dictionary<string, GuardCoin>
+        {
+            [Btc] = new(0.0012m, 60_000m, Rig.T0, Rig.T0, 0, 0.002m, 0.0008m), // 0.0008 of the old 0.001 half sold, then recovered
+        }) });
+
+        var g = GuardRig.Defaults(btc: 0.0012m, store: store); // 0.0006 kept: the new half, 0.0007, is sold
+
+        Assert.Equal((1, 0.0006m), (g.Coin.Stage, g.Coin.Kept));
+        Assert.Equal(Rig.T0 + TimeSpan.FromSeconds(2) + TimeSpan.FromHours(1), g.Coin.RestNotBefore); // from the first quote
+    }
+
+    [Fact]
+    public void ASecondStageSavedBeforeTheGap_WaitsTheGapFromTheRestart()
+    {
+        var store = new InMemoryEngineStateStore();
+        store.Update(s => s with { Guard = new GuardState(Coins: new Dictionary<string, GuardCoin>
+        {
+            [Btc] = new(0.001m, 60_000m, Rig.T0, Rig.T0, 1, 0.002m, 0m), // no StageAt
+        }) });
+        var restart = Rig.T0;
+
+        var g = GuardRig.Defaults(btc: 0.001m, store: store);
+
+        Assert.Equal(1, g.Coin.Stage);
+        Assert.True(g.Coin.RestNotBefore >= restart + TimeSpan.FromHours(1));
+    }
+
+    [Fact]
+    public async Task ARemainderAboveTheKeptShareWorthLessThanTheDust_ArmsNoStop()
+    {
+        var store = new InMemoryEngineStateStore();
+        store.Update(s => s with { Guard = new GuardState(Coins: new Dictionary<string, GuardCoin>
+        {
+            // Both stops done: 0.0006 kept and 0.00001 left over above it, worth under a euro.
+            [Btc] = new(0.00061m, 60_000m, Rig.T0, Rig.T0, 1, 0.002m, 0m, Position: 0.002m, StageAt: Rig.T0),
+        }) });
+        var g = new GuardRig(btc: 0.00061m, store: store,
+            options: new GuardOptions { Enabled = true, ConfirmFor = TimeSpan.Zero, StageGap = TimeSpan.Zero });
+        await g.RefreshAsync();
+
+        g.Hold(45_000m, TimeSpan.FromMinutes(5)); // far below the second stop
+
+        Assert.Equal(0, await g.RefreshAsync());
+        Assert.Null(g.Trigger.StopFor(Btc));
+        Assert.Empty(g.Protection.Orders());
+        Assert.Equal(0.00061m, await g.Protection.Held());
+    }
+
+    [Fact]
+    public async Task ALaterSale_StartsTheBuyBackWaitAgainFromItsPrice()
+    {
+        var g = new GuardRig(btc: 0.002m, options: new GuardOptions { Enabled = true, ConfirmFor = TimeSpan.Zero, StageGap = TimeSpan.Zero });
+        await g.RefreshAsync();
+        g.Hold(53_000m, TimeSpan.FromMinutes(1));
+        await g.RefreshAsync(); // 0.0007 sold at 53,000
+
+        for (var d = 0; d < 15; d++)
+        {
+            g.Mid(70_000m, TimeSpan.FromDays(1));
+            g.Mid(70_000m); // a new peak: half of what may be sold first again
+        }
+
+        await g.RefreshAsync();
+        Assert.True(Assert.Single(g.Guard.Rebuy).Signal);
+
+        g.Hold(62_000m, TimeSpan.FromMinutes(1)); // under the new first stop, 63,000
+        Assert.Equal(1, await g.RefreshAsync()); // half of the 0.0007 above the kept share
+
+        var rebuy = Assert.Single(g.Guard.Rebuy);
+        Assert.Equal((0.00105m, 62_000m, false), (rebuy.Sold, rebuy.Low, rebuy.Signal));
+    }
+
+    [Fact]
+    public void ACoinSavedBeforeTheKeptShare_CountsItFromWhatWasHeld()
+    {
+        var store = new InMemoryEngineStateStore();
+        store.Update(s => s with { Guard = new GuardState(Coins: new Dictionary<string, GuardCoin>
+        {
+            [Btc] = new(0.002m, 60_000m, Rig.T0, Rig.T0, 0, 0.002m, 0m), // no Position, no StageAt
+        }) });
+
+        var g = GuardRig.Defaults(store: store);
+
+        Assert.Equal(0.0006m, g.Coin.Kept);
+    }
 }
+

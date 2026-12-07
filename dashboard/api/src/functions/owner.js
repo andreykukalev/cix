@@ -197,10 +197,10 @@ async function createGuardRequest(request, context) {
   return ownerOnly(request, context, 'Watchdog setting', async () => {
     const doc = guardRequestDocument(await readBody(request), Date.now());
     const { result, stored } = await createInMode(doc);
-    context.log(`Owner Watchdog setting ${result}: ${doc.dropFraction} (${doc.id})`);
+    context.log(`Owner Watchdog setting ${result}: drop ${doc.dropFraction ?? '-'}, keep ${doc.keepFraction ?? '-'} (${doc.id})`);
     if (result === 'created') return respond(201, { result, request: guardRequestItem(doc) });
     if (!stored) return respond(200, { result, request: guardRequestItem(doc) });
-    return sameRequest(stored, doc, ['dropFraction'])
+    return sameRequest(stored, doc, ['dropFraction', 'keepFraction'])
       ? respond(200, { result, request: guardRequestItem(stored) })
       : respond(409, { error: DIFFERENT });
   });

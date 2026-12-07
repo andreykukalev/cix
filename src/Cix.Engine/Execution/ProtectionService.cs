@@ -516,9 +516,9 @@ public sealed partial class ProtectionService : BackgroundService
                     var floorValue = Math.Max(now_.MinimumQuote, 0.00000001m);
                     if (left <= 0 || left * quote.Mid < floorValue)
                         return ("done", null, false);
-                    // A remainder below the exchange minimum couldn't be sold later: then sell it with the part.
-                    if ((sellable - left) * quote.Mid >= floorValue)
-                        sellable = Math.Min(sellable, left);
+                    // Never more than the quota, even when what stays held is below the exchange minimum: it may be the share
+                    // the guard never sells (ADR-0034).
+                    sellable = Math.Min(sellable, left);
                 }
 
                 if (sellable <= 0)
